@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# IDE
+.idea/
+.vscode/
+
+# Build / packaging
+*.egg-info/
+build/
+dist/
+
+# Misc stray files
+packages.microsoft.gpg
+*.tar
+
+# Datasets that are not tracked (see note in README: only the generation code is uploaded)
+AI_algorithm/json/data_Trans_skip.json
+AI_algorithm/json/data_raw_2.json
+AI_algorithm/json/data_uniq.json
+AI_algorithm/json/normal_scores_uniq.json
+AI_algorithm/json/normal_scores_uniq.jsonl
+AI_algorithm/json/data_uniq.jsonl
+AI_algorithm/json/data_raw2.json
+AI_algorithm/json/data2_uniq.json
+AI_algorithm/json/data_GA_skip.json
+AI_algorithm/json/data_GA_skip_uniq.json
+AI_algorithm/json/data_Trans_fill*.jsonl
+AI_algorithm/json/data_GA_fill.json
+AI_algorithm/json/data_raw.json
+AI_algorithm/json/data_Trans_fill.json
+AI_algorithm/json/data_Trans_skip.jsonl
+
+# Generated analysis outputs (scripts live in tool/, results are not tracked)
+AI_algorithm/graph/
+AI_algorithm/tool/output.txt
+AI_algorithm/tool/results_distribution.png
+
+# Compiled manual (render docs/EN.md to PDF locally, don't track the artifact)
+docs/main.pdf
