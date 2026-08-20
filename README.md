@@ -1,8 +1,7 @@
 # card-game-ai
 
-Strictly speaking, this project is **not a game** — it is a small combinatorial
-optimization problem dressed up in card-game clothing. The task: given a
-"hand" `A` (6 values) and a "hand" `B` (3 values), find the insertion sequence
+It is a small combinatorial optimization problem dressed up in card-game clothing. 
+The task: given a"hand" `A` (6 values) and a "hand" `B` (3 values), find the insertion sequence
 that maximizes a score defined by a fixed matching/removal rule set. The card
 terminology is only a convenient mental model; the real subject is
 **decision-sequence optimization** and building cheap surrogate models that
