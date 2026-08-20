@@ -1,19 +1,25 @@
 # card-game-ai
 
-AI players for a card game: given a 6-card hand `A` and a 3-card hand `B`,
-predict the best insertion moves. Multiple approaches are implemented:
-Transformer (sequence model), genetic algorithm (GA), brute-force / tree
-search, and a score-only regression model.
+Strictly speaking, this project is **not a game** — it is a small combinatorial
+optimization problem dressed up in card-game clothing. The task: given a
+"hand" `A` (6 values) and a "hand" `B` (3 values), find the insertion sequence
+that maximizes a score defined by a fixed matching/removal rule set. The card
+terminology is only a convenient mental model; the real subject is
+**decision-sequence optimization** and building cheap surrogate models that
+mimic an expensive exhaustive search.
 
-**Full technical manual: [`docs/EN.md`](docs/EN.md)** — game rules, complexity
-analysis (NP-completeness, search-space bounds), all model designs (GA /
-recursive / Transformer) and their experimental comparisons.
+Multiple approaches are implemented: Transformer (sequence model), genetic
+algorithm (GA), brute-force / tree search, and a score-only regression model.
+
+**Full technical manual: [`docs/EN.md`](docs/EN.md)** — problem rules,
+complexity analysis (NP-completeness, search-space bounds), all model designs
+(GA / recursive / Transformer) and their experimental comparisons.
 
 ## Repo layout
 
 | Path | Role |
 |------|------|
-| `AI_algorithm/Trans.py` | Transformer move predictor (current focus; v2 training config, bf16 AMP, fixed LR schedule) |
+| `AI_algorithm/Trans.py` | Transformer move predictor (current focus; v2 training config: permutation augmentation, fixed LR schedule, fp32+TF32) |
 | `AI_algorithm/Enhanced_Trans.py` | Set-based (B as a set) Transformer variant |
 | `AI_algorithm/TAA_Trans.py` | Test-time-augmentation Transformer variant |
 | `AI_algorithm/AttentionMap_Trans.py` | Attention-map visualization |
@@ -21,7 +27,7 @@ recursive / Transformer) and their experimental comparisons.
 | `AI_algorithm/brute_force.py` / `tree.py` | Search baselines |
 | `AI_algorithm/transformer_score.py` | Score-only Transformer |
 | `AI_algorithm/tool/tool.py` | Shared core: insertion simulation, feature engineering, genome loading |
-| `AI_algorithm/tool/two_model_comparing.py` | Model comparison harness (`Compare_TwoModel`) |
+| `AI_algorithm/tool/two_model_comparing.py` | Fair evaluation harness (uniform fresh hands + brute-force truth, tie-aware accuracy) |
 | `AI_algorithm/Get_trainingset.py` / `Get_trainingset_huge.py` | Dataset generation |
 | `AI_algorithm/generalization_test.py` | Generalization testing |
 | `AI_algorithm/server.py` / `server_tester.py` | Flask serving layer |
@@ -32,7 +38,8 @@ recursive / Transformer) and their experimental comparisons.
 
 ## Training
 
-Current v2 run (512/8/6/2048, bf16 AMP, cosine LR):
+Current v2 run (512/8/6/2048, permutation augmentation `permute_b=True`,
+pos-weighted loss, fp32+TF32, cosine LR):
 
 ```bash
 python -u run_train_transformer.py

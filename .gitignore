@@ -41,3 +41,15 @@ AI_algorithm/tool/results_distribution.png
 
 # Compiled manual (render docs/EN.md to PDF locally, don't track the artifact)
 docs/main.pdf
+
+# Training logs & runtime artifacts
+training.log
+training_err.log
+
+# Large / transient model artifacts (v2 training weights & checkpoints, ~75MB each)
+trained/transformer_move_predictor_6x3_v2.pth
+trained/transformer_move_predictor_6x3_v2.pth.best.pt
+trained/transformer_move_predictor_6x3_v2.pth.latest.pt
+
+# Eval plot output
+compare.png

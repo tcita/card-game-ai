@@ -1,6 +1,7 @@
 import itertools
 import json
 import math
+import random
 import time
 
 import torch
@@ -268,9 +269,12 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
     return np.array(enhanced_sequence, dtype=np.float32)
 
 
-def prepare_data_transformer(sample: dict, num_a=6, num_b=3):
+def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False):
     """
     数据预处理：构建输入序列和目标输出，添加特征工程。
+
+    permute_b=True 时启用置换增强：对 B 施加随机置换 sigma，并按 sigma 同步
+    重映射特征与 order/pos 标签，使模型对所有 B 排列等价（训练时每 epoch 变化）。
     """
 
     A = sample["A"]
@@ -280,6 +284,16 @@ def prepare_data_transformer(sample: dict, num_a=6, num_b=3):
     if len(A) != num_a or len(B) != num_b:
         print(f"Warning: Skipping sample with A={A}, B={B} due to unexpected length (expected A:{num_a}, B:{num_b}).")
         return None, None, None
+
+    # 置换增强：随机重排 B，并把 best_moves 中的索引映射到新的下标空间
+    if permute_b:
+        sigma = list(range(num_b))
+        random.shuffle(sigma)
+        inv = [0] * num_b
+        for k in range(num_b):
+            inv[sigma[k]] = k
+        B = [B[sigma[k]] for k in range(num_b)]
+        best_moves = [[inv[idx], pos] for idx, pos in best_moves]
 
     input_sequence = build_enhanced_features(A, B, num_a, num_b)
 
@@ -299,6 +313,8 @@ import signal
 
 # 定义全局变量
 stop_training = False
+# 置换增强开关：训练时对 B 施加随机置换（由 run_train_transformer.py 或直接赋值开启）
+permute_b = False
 
 
 def signal_handler(sig, frame):
@@ -328,7 +344,8 @@ def lr_warmup(epoch, lr_max, warmup_epochs):
 def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/transformer_move_predictor_6x3.pth",
                 num_a=6, num_b=3, warmup_epochs=10, lr_max=0.0001, lr_min=0.0000005,
                 patience=10, min_delta=0.01, d_model=512, nhead=8,
-                num_encoder_layers=6, dim_feedforward=2048, dropout=0.1):
+                num_encoder_layers=6, dim_feedforward=2048, dropout=0.1, permute_b=False,
+                pos_weight=1.0):
     # 添加GPU信息检查
     if torch.cuda.is_available():
         print(f"GPU: {torch.cuda.get_device_name(0)}")
@@ -367,6 +384,12 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
     patience_counter = 0
     best_model_state = None
 
+    # checkpoint 路径：最佳模型 + 每 epoch 最新模型
+    best_ckpt_path = model_path + ".best.pt"
+    latest_ckpt_path = model_path + ".latest.pt"
+    print(f"最佳模型 checkpoint: {best_ckpt_path}")
+    print(f"最新模型 checkpoint: {latest_ckpt_path}")
+
     try:
         for epoch in range(epochs):
             if stop_training:
@@ -391,7 +414,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 inputs, order_targets, pos_targets = [], [], []
 
                 for sample in batch:
-                    input_seq, order_tgt, pos_tgt = prepare_data_transformer(sample, num_a=num_a, num_b=num_b)
+                    input_seq, order_tgt, pos_tgt = prepare_data_transformer(sample, num_a=num_a, num_b=num_b, permute_b=permute_b)
                     if input_seq is None:
                         continue
                     inputs.append(input_seq)
@@ -416,20 +439,29 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
 
                 optimizer.zero_grad()
 
-                # AMP (bf16 自动混合精度)：仅 GPU 上启用，RTX 50 系实测约 1.7x 提速
-                use_amp = device.type == "cuda"
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    order_logits, pos_preds = model(inputs)
+                # 纯 fp32 前向+反向（TF32 仍在 matmul 上启用，见 train_model 开头），
+                # 不使用 bf16 AMP：小模型下无显存压力，且避免低尾数精度引发的数值不稳定
+                order_logits, pos_preds = model(inputs)
 
-                    # 计算损失
-                    order_loss = order_criterion(order_logits, order_targets)
-                    pos_loss = pos_criterion(pos_preds, pos_targets)
+                # 计算损失
+                order_loss = order_criterion(order_logits, order_targets)
+                pos_loss = pos_criterion(pos_preds, pos_targets)
 
-                    loss = order_loss + pos_loss
+                loss = order_loss + pos_weight * pos_loss
+
+                # NaN/inf 防护：跳过非有限 loss 的批次，避免污染权重
+                if not torch.isfinite(loss):
+                    optimizer.zero_grad()
+                    print(f"    [skip] batch {batch_count}: 非有限 loss={loss.item():.4e}，跳过该批次")
+                    continue
 
                 loss.backward()
-                # 梯度裁剪
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                # 梯度裁剪（返回裁剪前总范数，用于检测 inf/nan 梯度）
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                if not torch.isfinite(grad_norm):
+                    optimizer.zero_grad()
+                    print(f"    [skip] batch {batch_count}: 非有限梯度范数={grad_norm.item():.4e}，跳过该批次")
+                    continue
                 optimizer.step()
 
                 total_loss += loss.item()
@@ -442,13 +474,26 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
             avg_loss = total_loss / batch_count if batch_count > 0 else total_loss
             print(f"Epoch {epoch + 1}/{epochs}, Average Loss: {avg_loss:.4f}, LR: {new_lr:.7f}")
 
+            # 发散检测：epoch 平均损失非有限值 -> 恢复最佳模型并停止
+            if not math.isfinite(avg_loss):
+                print(f"Epoch {epoch + 1} 平均损失非有限值({avg_loss:.4e})，判定训练发散，恢复最佳模型并停止")
+                if best_model_state is not None:
+                    model.load_state_dict(best_model_state)
+                    torch.save(best_model_state, best_ckpt_path)
+                    print(f"已恢复并保存最佳模型至 {best_ckpt_path}")
+                break
+
+            # 每 epoch 保存最新 checkpoint（覆盖写），保证中途中断/发散不丢进度
+            torch.save(model.state_dict(), latest_ckpt_path)
+
             # 早停检查
             if avg_loss < best_loss - min_delta:  # 有显著改善
                 best_loss = avg_loss
                 patience_counter = 0
                 # 保存当前最佳模型状态
                 best_model_state = model.state_dict().copy()
-                print(f"发现新的最佳模型，损失值: {best_loss:.4f}")
+                torch.save(best_model_state, best_ckpt_path)
+                print(f"发现新的最佳模型，损失值: {best_loss:.4f} (已保存至 {best_ckpt_path})")
             else:  # 没有显著改善
                 patience_counter += 1
                 print(f"未发现显著改善，耐心计数: {patience_counter}/{patience}")
@@ -780,6 +825,7 @@ def train():
     """
     加载训练数据并启动 Transformer(6x3) 训练过程
     """
+    global permute_b
 
     def load_jsonl_data(json_file_path):
         """
@@ -822,10 +868,10 @@ def train():
 
     # 调用 train_model 时传递固定长度，并使用新的模型路径
     # 观察训练拟合后可以手动结束训练
-
+    print("置换增强(permute_b):", permute_b)
     train_model(train_data, epochs=100, batch_size=2048, model_path=trans_path,
-                num_a=6, num_b=3, warmup_epochs=5, lr_max=0.0005, lr_min=0.0000001,
-                patience=8, min_delta=0.005)
+                num_a=6, num_b=3, warmup_epochs=5, lr_max=0.0003, lr_min=0.0000001,
+                patience=12, min_delta=0.005, permute_b=permute_b, pos_weight=2.0)
 
 
 _BLACK_HOLE_SINK = None

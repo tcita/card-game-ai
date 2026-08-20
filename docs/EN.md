@@ -681,14 +681,36 @@ $$
 $$
 It does **not perform any explicit enumeration or search**. Instead, it approximates the optimal strategy implicitly through pattern recognition. It is possible that the learned mapping effectively replicates the behavior of the original exhaustive recursive algorithm—or perhaps discovers an equally effective but more efficient implicit strategy. However, due to the complexity and opacity of deep neural networks, it is difficult to determine exactly what computation the model has internalized.  
 
-We further analyze this ambiguity—particularly the tension between the Transformer's ordered modeling paradigm and the order-independent nature of the target function—in the section titled **"The Transformer's Order Sensitivity: Observations, Possible Causes, and Open Questions."**
-
 Dataset generation function:
 
 ```python
 generate_training_data(num_samples=10000)  
 ```
 (implementation available at [source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Get_trainingset.py#L15))
+
+> **Tie-breaking bias — the generator is not tie-aware.**  
+> `recursive_StrategyAndScore` returns a *single* `best_moves` per `(A, B)`, even
+> though most hands admit several strategies that all reach the same `max_score`
+> (ties). The recursion resolves ties deterministically (strict `>` comparison
+> combined with its internal iteration order), so the emitted label is **one
+> arbitrary member of the tied-optimal set**, not "the unique optimum". Empirically
+> this skews the label distribution badly: the order `(2,1,0)` never appears, while
+> `(1,2,0)` / `(0,1,2)` / `(0,2,1)` cover roughly 90% of samples. Consequences:
+>
+> - **The label is not tie-aware**: an equally-optimal strategy that differs from the
+>   emitted `best_moves` would be marked wrong by an exact-match evaluator. Any
+>   evaluation must therefore compute the true `max_score` by brute force and compare
+>   by *score equality* (tie-aware accuracy), not by label matching.
+> - **It biases what the model learns**: a model trained on this data picks up the
+>   tie-break pattern instead of the true set of optimal strategies, which surfaces as
+>   the order sensitivity analyzed later (see the "Order Sensitivity" section).
+> - **Training must be made permutation-aware**: applying a random permutation to `B`
+>   and remapping the labels accordingly (`permute_b=True`, see
+>   `prepare_data_transformer`) exposes all tied-optimal orders to the model and
+>   forces it to become permutation-invariant. The cost is a higher, unavoidable
+>   cross-entropy floor (≈ the log of the average tied-set size, ~3.4 for this
+>   problem), so total loss can no longer be used as the success metric — score-based,
+>   tie-aware evaluation is the criterion that matters.
 
 Here is a key point:
 
