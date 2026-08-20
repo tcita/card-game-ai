@@ -554,7 +554,7 @@ Consequently, the exhaustive recursive search (`Recursive_StrategyAndScore`) mus
 
 ### NP-completeness Proof for the Exact-Score Decision Variant
 
-We prove that the exact-score decision variant `CARD_GAME_DEC_EQ` — "does a strategy exist whose total score exactly equals K?" — is NP-complete, via a Karp reduction from **Subset Sum** (a classic NP-complete problem [1], restricted to distinct positive integers).
+We prove that the exact-score decision variant `CARD_GAME_DEC_EQ` — "does a strategy exist whose total score exactly equals K?" — is NP-complete, via a Karp reduction from **Subset Sum** (a classic NP-complete problem, restricted to distinct positive integers).
 
 #### Reduction
 
@@ -646,7 +646,7 @@ During this process, the `Recursive_StrategyAndScore` algorithm generates output
 
 ## Model Selection
 
-I selected the **Transformer** [3] and **Genetic Algorithm (GA)** [4] as AI models to explore this problem.
+I selected the **Transformer** and **Genetic Algorithm (GA)** as AI models to explore this problem.
 
 The reasons for choosing the **Genetic Algorithm** are twofold:  
 First, the decision sequence space is extremely large, and each decision depends on the outcome of the previous step. Genetic algorithms excel at searching for optimal solutions in complex, high-dimensional, discontinuous, or non-differentiable search spaces—precisely the characteristics of our problem.  
@@ -679,7 +679,7 @@ In contrast, the **Transformer model** directly leverages the full training data
 $$
 (A, B) \longmapsto \text{best\_moves}.
 $$
-It does **not perform any explicit enumeration or search**. Instead, it approximates the optimal strategy implicitly through pattern recognition. It is possible that the learned mapping effectively replicates the behavior of the original exhaustive recursive algorithm—or perhaps discovers an equally effective but more efficient implicit strategy. However, due to the complexity and opacity of deep neural networks, it is difficult to determine exactly what computation the model has internalized.  
+It does **not perform any explicit enumeration or search**. Instead, it approximates the optimal strategy implicitly through pattern recognition. It is possible that the learned mapping effectively replicates the behavior of the original exhaustive recursive algorithm—or perhaps discovers an equally effective but more efficient implicit strategy. However, due to the complexity and opacity of deep neural networks, it is difficult to determine exactly what computation the model has internalized. 
 
 Dataset generation function:
 
@@ -767,7 +767,7 @@ The genome is a 6-dimensional weight vector corresponding to six game features:
 #### Evolutionary Strategies  
 Two evolutionary strategies are employed:  
 - A traditional genetic algorithm  
-- An island model algorithm [5]  
+- An island model algorithm  
 The algorithm adaptively selects between these strategies based on historical performance.  
 
 #### Fitness Evaluation  
@@ -776,9 +776,8 @@ The algorithm adaptively selects between these strategies based on historical pe
 - For each possible card insertion position, the evaluation score is computed as the dot product between the feature vector and the weight vector.  
 
 #### Optimization Mechanisms  
-- **GPU acceleration**: Using PyTorch tensor operations  
-- **Parallel evaluation**: Multiprocessing to evaluate different individuals concurrently  
-- **Batch processing**: Minimizing GPU invocation overhead  
+- **Vectorized evaluation**: All insertion positions of a card are computed as a NumPy feature matrix and scored in a single matrix–vector product (CPU only, no GPU / PyTorch involved)
+- **Parallel evaluation**: Multiprocessing to evaluate different individuals concurrently (CPU cores)
 - **Early stopping**: Termination if no improvement is observed over consecutive generations  
 
 #### Training Configuration  
@@ -1845,7 +1844,7 @@ docker run -p 5000:5000 --name gameserver gameserver:1.0
 
 Unity's programming paradigm differs significantly from general software development. Unity's C# script code is deeply coupled with Unity's own components. To fully understand the functionality of a piece of code, one must first have a certain understanding of the Unity engine itself.
 
-I developed based on the Unity community framework [2], where the key points at the code level are: understanding the logic and complex inheritance relationships of the framework APIs, and how to use various APIs combined with Unity components for programming to achieve the desired functionality. This is difficult to describe in words and somewhat disconnected from the main theme of this document. Therefore, I present C4 model diagrams of the Unity architecture I designed and implemented to explain this Unity client, focusing our attention on the software architecture:
+I developed based on the Unity community framework, where the key points at the code level are: understanding the logic and complex inheritance relationships of the framework APIs, and how to use various APIs combined with Unity components for programming to achieve the desired functionality. This is difficult to describe in words and somewhat disconnected from the main theme of this document. Therefore, I present C4 model diagrams of the Unity architecture I designed and implemented to explain this Unity client, focusing our attention on the software architecture:
 
 Using draw.io to create C4 model drafts, then writing DSL scripts and rendering them as PNG format images:
 
@@ -1909,7 +1908,7 @@ enter `docker start gameserver` in the Debian terminal running on WSL2 to start 
 Starting the game in Unity project's development interface, the cards in the middle of the screen are the cards on the field, a total of 6 cards (A in the card game optimal strategy problem).
 The 3 cards below are the player's hand cards (B in the card game optimal strategy problem).
 (
-The text in the transparent dialog box above is randomly generated greetings I called using the Qwen* API online. I set several initial personalities:
+The text in the transparent dialog box above is randomly generated greetings I called using the Qwen API online. I set several initial personalities:
 {
       "Absent-minded", "Graceful", "Impatient", "Emotionally fragile",
       "Pessimistic", "Gentle", "Competitive", "Vain", "Shy", "Nervous"
@@ -1917,8 +1916,6 @@ The text in the transparent dialog box above is randomly generated greetings I c
 }
 One is randomly selected locally (the reason for using local randomization rather than letting the LLM randomize is that, through my testing, before this document was completed, Qwen had a tendency to favor positive personality choices), used as one of the Prompts, combined with other prompts to have the LLM generate a sentence to greet the player. This time the randomly selected personality was Pessimistic.
 
->[Qwen]* LLM developed by Alibaba
-***
 ![Game Demo 3](3.png)
 
 First is the player's turn. I played 3 cards. Note that the first two cards did not cause a match, but the last card's value is the same as the first card on the field, both are 2, so it matches all cards and scores.
