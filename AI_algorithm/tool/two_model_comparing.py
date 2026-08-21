@@ -43,14 +43,17 @@ ARCH_PRESETS = {
 }
 
 
-def make_predictor(model_path, preset, input_dim=7, canonicalize=None):
+def make_predictor(model_path, preset, input_dim=7, canonicalize=None, pos_cls=False):
     """从模型文件构造 (A,B) -> moves 的预测函数。
-    canonicalize: None=跟随全局 _T.canonicalize_inference；True/False=强制开关。"""
+    canonicalize: None=跟随全局 _T.canonicalize_inference；True/False=强制开关。
+    pos_cls: 模型是否用 pos 分类头（影响解码）。"""
     cfg = ARCH_PRESETS[preset]
-    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1, **cfg)
+    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1,
+                                     pos_cls=pos_cls, **cfg)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.to(device).eval()
     canon = canonicalize  # 闭包捕获；None 在 predict 里回退到全局
+    from AI_algorithm.Trans import decode_pos_cls
 
     def predict(A, B):
         # 输入规范化：B 升序后喂特征，输出 unsort 回调用方 B 空间（结构置换不变）
@@ -66,8 +69,12 @@ def make_predictor(model_path, preset, input_dim=7, canonicalize=None):
         with torch.no_grad():
             order_logits, pos_preds = model(inp)
         order = sort_order(order_logits).squeeze(0).cpu().numpy()
-        pos_raw = pos_preds.squeeze(0).cpu().numpy()
-        moves = [[int(order[k]), int(np.clip(pos_raw[k], 0, 6 + k))] for k in range(3)]
+        if model.pos_cls:
+            pos = decode_pos_cls(pos_preds, 6, 3).squeeze(0).cpu().numpy().tolist()
+        else:
+            pos_raw = pos_preds.squeeze(0).cpu().numpy()
+            pos = [int(np.clip(pos_raw[k], 0, 6 + k)) for k in range(3)]
+        moves = [[int(order[k]), pos[k]] for k in range(3)]
         if sigma is not None:
             moves = [[int(sigma[m[0]]), m[1]] for m in moves]
         return moves
@@ -120,6 +127,9 @@ def run_evaluation(model_fns, labels, rounds=2000, decomp_n=400):
     for i in range(rounds):
         A, B = deal_cards_tool()
         max_score, _ = recursive_StrategyAndScore(A, B)
+        # 滤平凡 0 分样本（任意策略都得 0 分，无最优解；与训练数据生成协议一致）
+        if max_score == 0:
+            continue
         true_list.append(max_score)
 
         moves_list = []

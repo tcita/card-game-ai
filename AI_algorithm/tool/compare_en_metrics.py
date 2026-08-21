@@ -95,9 +95,12 @@ def run(algos, n, seed):
     times = {name: [] for name in algos}
     true_scores = []
 
-    for i in range(n):
+    counted = 0
+    while counted < n:
         A, B = deal_cards_tool()
         max_score, _ = recursive_StrategyAndScore(A, B)
+        if max_score == 0:  # 滤平凡 0 分样本，与训练协议一致
+            continue
         true_scores.append(max_score)
         for name, fn in algos.items():
             t0 = time.perf_counter()
@@ -105,8 +108,9 @@ def run(algos, n, seed):
             times[name].append(time.perf_counter() - t0)
             s = strategy_TrueScore(A, B, moves)
             scores[name].append(s)
-        if (i + 1) % 200 == 0:
-            print(f"  ... {i+1}/{n}")
+        counted += 1
+        if counted % 200 == 0:
+            print(f"  ... {counted}/{n}")
 
     return {name: np.array(v) for name, v in scores.items()}, np.array(true_scores), times
 
@@ -246,9 +250,12 @@ def main():
         full_inv = 0
         total_p = 0
         hit_p = 0
-        for i in range(n_perm):
+        counted = 0
+        while counted < n_perm:
             A, B = deal_cards_tool()
             ms, _ = recursive_StrategyAndScore(A, B)
+            if ms == 0:  # 滤平凡 0 分样本，与训练协议一致
+                continue
             perms = list({tuple(p) for p in _it.permutations(B)})
             hit = 0
             for pB in perms:
@@ -259,6 +266,7 @@ def main():
             hit_p += hit
             if hit == len(perms):
                 full_inv += 1
+            counted += 1
         perm_results[name] = (full_inv / n_perm, hit_p / total_p if total_p else 0.0)
     print(f"{'Metric':<32}{'GA':>10}{'v1':>10}{'canon2m':>10}")
     print(f"{'全排列达最优占比':<24}{perm_results['GA'][0]:>10.3f}"

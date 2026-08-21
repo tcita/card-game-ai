@@ -81,6 +81,8 @@ def main():
                     help="一致性正则开始生效的 epoch（默认2，此前只用监督项）")
     ap.add_argument("--canonicalize", action="store_true",
                     help="输入规范化：训练+推理都把 B 确定性升序（结构置换不变，保留原架构表达力）")
+    ap.add_argument("--pos-cls", action="store_true",
+                    help="pos 分类头：每元素输出 9 个插入位置类别 + tie-aware soft target，从根消除取整落空")
     ap.add_argument("--perm-n", type=int, default=200,
                     help="置换不变性/一致率测试手牌数")
     ap.add_argument("--baseline", default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
@@ -135,6 +137,7 @@ def main():
         consist_lambda=args.consist,
         consist_ramp_epochs=args.consist_ramp,
         canonicalize_b=args.canonicalize,
+        pos_cls=args.pos_cls,
     )
 
     # 推理开关：候选按 canonicalize 设置，基线恒为 False（训练时未规范）
@@ -142,10 +145,12 @@ def main():
 
     # 评估：候选模型 vs 基线（候选按 canonicalize，基线恒关、按其训练维度加载）
     print(f"[{tag}] 评测（rounds={args.rounds}, decomp={args.decomp}）...")
-    model_fns = [make_predictor(model_path, "v2", input_dim=7, canonicalize=args.canonicalize)]
+    model_fns = [make_predictor(model_path, "v2", input_dim=7, canonicalize=args.canonicalize,
+                                pos_cls=args.pos_cls)]
     labels = [f"exp_{tag}"]
     if os.path.exists(args.baseline):
-        model_fns.append(make_predictor(args.baseline, "v2", input_dim=args.baseline_dim, canonicalize=False))
+        model_fns.append(make_predictor(args.baseline, "v2", input_dim=args.baseline_dim,
+                                        canonicalize=False, pos_cls=False))
         labels.append(f"baseline({os.path.basename(args.baseline)})")
     results, true_scores, tied_sizes, achieved = run_evaluation(
         model_fns, labels, rounds=args.rounds, decomp_n=args.decomp)
@@ -153,7 +158,7 @@ def main():
 
     # 置换不变性 + 输出一致率（候选模型；实验焦点）
     print(f"[{tag}] 置换不变性 + 输出一致率（perm_n={args.perm_n}）...")
-    cand_model = load_eval_model(model_path, "v2")
+    cand_model = load_eval_model(model_path, "v2", pos_cls=args.pos_cls)
     inv = permutation_invariance(cand_model, args.perm_n, input_dim=7)
     consist_full, consist_ratio = measure_consistency(cand_model, args.perm_n, input_dim=7)
     print(f"\n=== 置换指标（exp_{tag}）===")

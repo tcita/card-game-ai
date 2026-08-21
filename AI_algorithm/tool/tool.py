@@ -123,6 +123,14 @@ def init_deck_tool():
 
 
 def deal_cards_tool():
+    """均匀发牌：A 6 张 distinct，B 3 张从剩余牌堆随机抽（可重复、可与 A 无交集）。
+
+    历史上本函数曾强制 B[0] ∈ A 以"保证有得分机会"，但那会系统性低估
+    B 内部重复但与 A 无交集的高价值样本（两张同值牌可消掉整个 A，见
+    EXPERIMENT_NOTES §6.11），且与 EN.md §78-86 的规则描述（全随机发牌）不符。
+    现改为全随机发牌。max_score==0 的平凡样本（A∩B=∅ 且 B 无重复）由
+    数据生成器/评测脚本在调用后过滤（递归算真值后丢弃 max_score==0），
+    而非在此处设启发式约束。"""
     deck = init_deck_tool()
     random.shuffle(deck)
     a_unique = set()
@@ -132,15 +140,8 @@ def deal_cards_tool():
         if card not in a_unique:
             a_unique.add(card)
             A.append(card)
-
-    available_A = [card for card in deck if card in a_unique]
-    # 第一张牌必须是与A中某张牌数字相同的牌
-    selected = random.choice(available_A)
-    deck.remove(selected)  # 从剩余牌中移除选中的牌
-    B = [selected]
-    # 抽取剩余两张牌
-    for _ in range(2):
-        B.append(deck.pop())
+    # B 三张都从剩余牌堆随机抽（不强制与 A 相交）
+    B = [deck.pop() for _ in range(3)]
     return A, B
 
 import pickle

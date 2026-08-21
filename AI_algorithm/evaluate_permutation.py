@@ -38,9 +38,10 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset, input_dim=7):
+def load_model(path, preset, input_dim=7, pos_cls=False):
     cfg = ARCH_PRESETS[preset]
-    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1, **cfg)
+    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1,
+                                     pos_cls=pos_cls, **cfg)
     model.load_state_dict(torch.load(path, map_location=device))
     model.to(device).eval()
     return model
@@ -61,9 +62,14 @@ def predict_strategy(model, A, B, num_a=6, num_b=3, input_dim=7):
     with torch.no_grad():
         order_logits, pos_preds = model(inp)
     order = sort_order(order_logits).squeeze(0).cpu().numpy()
-    pos_raw = pos_preds.squeeze(0).cpu().numpy()
-    pos_base = len(A)
-    moves = [[int(order[k]), int(np.clip(pos_raw[k], 0, pos_base + k))] for k in range(num_b)]
+    if getattr(model, 'pos_cls', False):
+        from AI_algorithm.Trans import decode_pos_cls
+        pos = decode_pos_cls(pos_preds, num_a, num_b).squeeze(0).cpu().numpy().tolist()
+    else:
+        pos_raw = pos_preds.squeeze(0).cpu().numpy()
+        pos_base = len(A)
+        pos = [int(np.clip(pos_raw[k], 0, pos_base + k)) for k in range(num_b)]
+    moves = [[int(order[k]), pos[k]] for k in range(num_b)]
     if sigma is not None:
         moves = [[int(sigma[m[0]]), m[1]] for m in moves]
     return moves
@@ -79,15 +85,19 @@ def score_accuracy(model, n_hands, tag="", input_dim=7):
     hits = 0
     achieved_list = []
     bias_list = []
-    for _ in range(n_hands):
+    counted = 0
+    while counted < n_hands:
         A, B = deal_cards_tool()
         max_score = true_max_score(A, B)
+        if max_score == 0:  # 滤平凡 0 分样本，与训练协议一致
+            continue
         moves = predict_strategy(model, A, B, input_dim=input_dim)
         achieved = strategy_TrueScore(A, B, moves)
         achieved_list.append(achieved)
         bias_list.append(max_score - achieved)
         if achieved == max_score:
             hits += 1
+        counted += 1
     acc = hits / n_hands
     return {
         "tie_aware_acc": acc,
@@ -107,9 +117,12 @@ def permutation_invariance(model, n_hands, tag="", input_dim=7):
     full_hit = 0
     total_perms = 0
     hit_perms = 0
-    for _ in range(n_hands):
+    counted = 0
+    while counted < n_hands:
         A, B = deal_cards_tool()
         max_score = true_max_score(A, B)
+        if max_score == 0:  # 滤平凡 0 分样本，与训练协议一致
+            continue
         perms = list({tuple(p) for p in itertools.permutations(B)})  # 去重
         hit = 0
         for pB in perms:
@@ -120,6 +133,7 @@ def permutation_invariance(model, n_hands, tag="", input_dim=7):
         hit_perms += hit
         if hit == len(perms):
             full_hit += 1
+        counted += 1
     return {
         "full_invariance": full_hit / n_hands,
         "perm_hit_ratio": hit_perms / total_perms if total_perms else 0.0,
@@ -149,6 +163,8 @@ def main():
                     help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
     ap.add_argument("--canonicalize", action="store_true",
                     help="推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套；结构置换不变）")
+    ap.add_argument("--pos-cls", action="store_true",
+                    help="模型用 pos 分类头（加载 pos_cls 训练的模型时配套）")
     args = ap.parse_args()
 
     _T.use_future_score = args.future_score
@@ -159,7 +175,7 @@ def main():
     print("model2:", args.model2, "preset=", args.preset2, "dim=", args.dim2)
 
     if os.path.exists(args.model1):
-        m1 = load_model(args.model1, args.preset1, input_dim=args.dim1)
+        m1 = load_model(args.model1, args.preset1, input_dim=args.dim1, pos_cls=args.pos_cls)
         acc1 = score_accuracy(m1, args.n, "model1", input_dim=args.dim1)
         inv1 = permutation_invariance(m1, args.perm_n, "model1", input_dim=args.dim1)
         print_report("model1", acc1, inv1)
@@ -167,7 +183,7 @@ def main():
         print(f"[skip] model1 不存在: {args.model1}")
 
     if os.path.exists(args.model2) and args.model2 != args.model1:
-        m2 = load_model(args.model2, args.preset2, input_dim=args.dim2)
+        m2 = load_model(args.model2, args.preset2, input_dim=args.dim2, pos_cls=False)
         acc2 = score_accuracy(m2, args.n, "model2", input_dim=args.dim2)
         inv2 = permutation_invariance(m2, args.perm_n, "model2", input_dim=args.dim2)
         print_report("model2", acc2, inv2)

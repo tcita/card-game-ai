@@ -108,7 +108,7 @@ class PositionalEncoding(nn.Module):
 class TransformerMovePredictor(nn.Module):
     def __init__(self, input_dim=7, d_model=128, nhead=8, num_encoder_layers=3,
                  dim_feedforward=512, dropout=0.1, num_a=6, num_b=3,
-                 b_shared_pos=False, b_set_pool=False):
+                 b_shared_pos=False, b_set_pool=False, pos_cls=False):
         super(TransformerMovePredictor, self).__init__()
         # 验证传入的 num_a 和 num_b 是否符合预期
         if num_a != 6 or num_b != 3:
@@ -119,6 +119,11 @@ class TransformerMovePredictor(nn.Module):
         self.num_b = num_b
         self.b_shared_pos = b_shared_pos
         self.b_set_pool = b_set_pool
+        # pos 分类头：每元素输出 num_a+num_b=9 个插入位置类别（第 k 步实际合法范围 0..6+k，
+        # 超出用 -inf mask）。诊断证明回归值离合法位置仅 0.09，取整落空是解码缺陷；
+        # 分类头 + tie-aware soft target 从根消除"取整落空"。
+        self.pos_cls = pos_cls
+        self.pos_max = num_a + num_b  # 9
         #  seq_len=6 + 3 = 9
         self.seq_len = num_a + num_b
         self.d_model = d_model
@@ -134,6 +139,9 @@ class TransformerMovePredictor(nn.Module):
 
         # 位置预测头：为每个元素预测其绝对位置或类别 (输出 num_b 个值)
         self.pos_head = nn.Linear(num_b * d_model, num_b)
+        # pos 分类头：每个 B 元素输出 pos_max=9 个插入位置类别 logits
+        if pos_cls:
+            self.pos_cls_head = nn.Linear(num_b * d_model, num_b * (num_a + num_b))
 
         # 方案 B：B 行集合池化（排列不变架构）
         # B 元素用共享 MLP 编码（等变、无位置），池化成集合上下文；输出靠元素自身+不变上下文
@@ -175,6 +183,9 @@ class TransformerMovePredictor(nn.Module):
         self.order_head.bias.data.zero_()
         self.pos_head.weight.data.uniform_(-initrange, initrange)
         self.pos_head.bias.data.zero_()
+        if self.pos_cls:
+            self.pos_cls_head.weight.data.uniform_(-initrange, initrange)
+            self.pos_cls_head.bias.data.zero_()
         if self.b_set_pool:
             self.b_embed.weight.data.uniform_(-initrange, initrange)
             self.b_embed.bias.data.zero_()
@@ -293,30 +304,53 @@ class TransformerMovePredictor(nn.Module):
 
         pos_preds = self.pos_head(b_features_flat)  # (batch_size, 3)
 
+        if self.pos_cls:
+            # pos 分类 logits: (batch_size, num_b, pos_max=9) 每元素 9 个插入位置类别
+            pos_cls_logits = self.pos_cls_head(b_features_flat).view(-1, self.num_b, self.pos_max)
+            return order_logits, pos_cls_logits
+
         return order_logits, pos_preds
 
 
 # --- 数据准备和训练逻辑  ---
 # 代表优先级的连续分数 (logits)，解码成的离散项目顺序
 def sort_order(logits):
-    # probs = torch.softmax(logits / temperature, dim=-1)
-    order_indices = torch.argsort(logits, dim=1, descending=True)
-    order = order_indices[:, 0, :]
+    """从 order_logits (B, 元素, 步) 解码出每步选哪个 B 元素 -> (B, num_b)。
 
-    if order.dim() == 1:
-        order = order.unsqueeze(0)
-
-    batch_size = order.shape[0]
-    num_b = order.shape[1]  # Should be 3
-    valid_permutations = torch.stack([torch.randperm(num_b) for _ in range(batch_size)]).to(order.device)
-
-    is_invalid = torch.zeros(batch_size, dtype=torch.bool, device=order.device)
-    for b in range(batch_size):
-        if len(torch.unique(order[b])) != num_b:
-            is_invalid[b] = True
-
-    order[is_invalid] = valid_permutations[is_invalid]
+    确定性贪心解码：每步在未选元素中选分数最高的。
+    相比旧的 argsort+randperm 回退：(1) 确定性（同输入恒同输出，消除评测噪声）；
+    (2) 不会因 logits 并列随机选到差排列；argsort 贪心在并列时按元素下标序破平。
+    logits 语义 (B, 元素, 步)：dim1=元素选择维度，逆映射 order 用行索引。
+    """
+    if logits.dim() == 2:
+        logits = logits.unsqueeze(0)
+    batch_size, num_b, _ = logits.shape  # (B, 元素=3, 步=3)
+    order = torch.zeros(batch_size, num_b, dtype=torch.long, device=logits.device)
+    used = torch.zeros(batch_size, num_b, dtype=torch.bool, device=logits.device)
+    masked = logits.clone()
+    for step in range(num_b):
+        # 已选元素分数设 -inf，本步只在未选元素中选最高分
+        masked = masked.masked_fill(used.unsqueeze(-1), float('-inf'))
+        # 每步选分数最高的元素 (B,)
+        pick = masked[:, :, step].argmax(dim=1)
+        order[:, step] = pick
+        used[torch.arange(batch_size, device=logits.device), pick] = True
     return order
+
+
+def decode_pos_cls(pos_cls_logits, num_a=6, num_b=3):
+    """从 pos 分类 logits (B, 元素, pos_max=9) 解码出每元素插入位置 -> (B, num_b) int。
+    第 k 步合法范围 0..num_a+k，超出 mask。argmax 出合法位置类别索引。"""
+    if pos_cls_logits.dim() == 2:
+        pos_cls_logits = pos_cls_logits.unsqueeze(0)
+    batch_size, nb, pos_max = pos_cls_logits.shape
+    masked = pos_cls_logits.clone()
+    for step in range(nb):
+        upper = num_a + step  # 第 step 步最大合法位置
+        if upper + 1 < pos_max:
+            masked[:, step, upper + 1:] = float('-inf')
+    pos = masked.argmax(dim=-1)  # (B, num_b)
+    return pos
 
 
 
@@ -523,7 +557,8 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 patience=10, min_delta=0.01, d_model=512, nhead=8,
                 num_encoder_layers=6, dim_feedforward=2048, dropout=0.1, permute_b=False,
                 pos_weight=1.0, log_file=None, b_shared_pos=False, b_set_pool=False,
-                consist_lambda=0.0, consist_ramp_epochs=2, canonicalize_b=False):
+                consist_lambda=0.0, consist_ramp_epochs=2, canonicalize_b=False,
+                pos_cls=False):
     """置换一致性正则：
     - consist_lambda>0 时，batch 内每个样本用两种随机 B 排列各前向一次，
       输出逆映射回原始 B 索引空间后做一致性损失（order 用 softmax 对称 KL，pos 用 MSE）。
@@ -548,7 +583,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                                      num_encoder_layers=num_encoder_layers,
                                      dim_feedforward=dim_feedforward, dropout=dropout,
                                      num_a=num_a, num_b=num_b, b_shared_pos=b_shared_pos,
-                                     b_set_pool=b_set_pool).to(device)
+                                     b_set_pool=b_set_pool, pos_cls=pos_cls).to(device)
 
     _log(f"模型参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad)}", log_file)
     _log(f"模型是否在GPU上: {next(model.parameters()).is_cuda}", log_file)
@@ -558,7 +593,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
          f"pos_weight: {pos_weight} | d_model: {d_model} | layers: {num_encoder_layers} | "
          f"canonicalize_b: {canonicalize_b} | consist_lambda: {consist_lambda} | "
          f"consist_ramp: {consist_ramp_epochs} | b_shared_pos: {b_shared_pos} | "
-         f"b_set_pool: {b_set_pool}", log_file)
+         f"b_set_pool: {b_set_pool} | pos_cls: {pos_cls}", log_file)
 
     optimizer = optim.AdamW(model.parameters(), lr=lr_max, weight_decay=0.01)
 
@@ -661,25 +696,61 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 # 计算损失
                 order_loss = order_criterion(order_logits, order_targets)
 
-                # tie-aware pos 目标：样本带 pos_ties 时用 min-MSE（朝最近合法位置元组回归）
-                tie_idx = [b for b, t in enumerate(pos_ties_batch) if t]
-                if tie_idx:
-                    # 向量化：把本批次的所有 pos_ties padding 成 (n, K_max, 3)，一次算出 min-MSE
-                    K_max = max(len(pos_ties_batch[b]) for b in tie_idx)
-                    n_tie = len(tie_idx)
-                    padded = torch.zeros(n_tie, K_max, 3, dtype=torch.float32, device=device)
-                    valid = torch.zeros(n_tie, K_max, dtype=torch.bool, device=device)
-                    for j, b in enumerate(tie_idx):
-                        t = pos_ties_batch[b]
-                        k = len(t)
-                        padded[j, :k] = torch.tensor(t, dtype=torch.float32, device=device)
-                        valid[j, :k] = True
-                    preds_tie = pos_preds[tie_idx]  # (n_tie, 3)
-                    mse_all = ((preds_tie.unsqueeze(1) - padded) ** 2).mean(dim=2)  # (n_tie, K_max)
-                    mse_all = torch.where(valid, mse_all, torch.full_like(mse_all, float('inf')))
-                    pos_loss = mse_all.min(dim=1).values.mean()
+                if pos_cls:
+                    # pos 分类头：tie-aware soft target。
+                    # pos_ties 是该样本全部达 max_score 的位置元组集合（平均 ~38 条）。
+                    # 每个元素把它所有合法位置标 1/K 做 soft target，CrossEntropy 朝合法集合均匀分布回归。
+                    # 第 k 步实际合法范围 0..num_a+k（共 num_a+k+1 个），超出范围类别 mask -inf。
+                    # pos 不随 B 排列变化（相对 A），故 pos_ties 直接用，无需 remap。
+                    pos_cls_logits = pos_preds  # (B, 3, pos_max=9)
+                    B_b = pos_cls_logits.size(0)
+                    pos_max = num_a + num_b  # 9
+                    step_max = [num_a + k for k in range(num_b)]  # 第k步最大合法位置 6,7,8
+                    # 构造 soft target (B, 3, pos_max)
+                    tgt = torch.zeros(B_b, num_b, pos_max, device=device)
+                    for b in range(B_b):
+                        ties = pos_ties_batch[b]
+                        if ties:  # 有合法集合：均匀分布
+                            k = len(ties)
+                            for tup in ties:
+                                for step in range(num_b):
+                                    p = int(tup[step])
+                                    if p <= step_max[step]:
+                                        tgt[b, step, p] += 1.0 / k
+                        else:  # 无 pos_ties：退化为单点 hard target
+                            for step in range(num_b):
+                                p = int(pos_targets[b, step].item())
+                                if p <= step_max[step]:
+                                    tgt[b, step, p] = 1.0
+                    # mask 非法位置（超出 step_max 的类别）logit 设 -inf，避免被选
+                    mask = torch.zeros(B_b, num_b, pos_max, dtype=torch.bool, device=device)
+                    for step in range(num_b):
+                        mask[:, step, step_max[step] + 1:] = True
+                    pos_cls_logits = pos_cls_logits.masked_fill(mask, float('-inf'))
+                    # soft-target 交叉熵：-sum(tgt * log_p)。
+                    # 注意：被 mask 位置 log_p=-inf 且 tgt=0，0*(-inf)=nan，故用 where 屏蔽。
+                    log_p = torch.log_softmax(pos_cls_logits, dim=-1)  # (B,3,9)
+                    pos_loss = -torch.where(tgt > 0, tgt * log_p, torch.zeros_like(tgt * log_p)).sum(dim=-1).mean()
                 else:
-                    pos_loss = pos_criterion(pos_preds, pos_targets)
+                    # tie-aware pos 目标：样本带 pos_ties 时用 min-MSE（朝最近合法位置元组回归）
+                    tie_idx = [b for b, t in enumerate(pos_ties_batch) if t]
+                    if tie_idx:
+                        # 向量化：把本批次的所有 pos_ties padding 成 (n, K_max, 3)，一次算出 min-MSE
+                        K_max = max(len(pos_ties_batch[b]) for b in tie_idx)
+                        n_tie = len(tie_idx)
+                        padded = torch.zeros(n_tie, K_max, 3, dtype=torch.float32, device=device)
+                        valid = torch.zeros(n_tie, K_max, dtype=torch.bool, device=device)
+                        for j, b in enumerate(tie_idx):
+                            t = pos_ties_batch[b]
+                            k = len(t)
+                            padded[j, :k] = torch.tensor(t, dtype=torch.float32, device=device)
+                            valid[j, :k] = True
+                        preds_tie = pos_preds[tie_idx]  # (n_tie, 3)
+                        mse_all = ((preds_tie.unsqueeze(1) - padded) ** 2).mean(dim=2)  # (n_tie, K_max)
+                        mse_all = torch.where(valid, mse_all, torch.full_like(mse_all, float('inf')))
+                        pos_loss = mse_all.min(dim=1).values.mean()
+                    else:
+                        pos_loss = pos_criterion(pos_preds, pos_targets)
 
                 loss = order_loss + pos_weight * pos_loss
 
@@ -829,10 +900,13 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
             order_logits, pos_preds = model(input_tensor)
 
         pred_order_indices = sort_order(order_logits).squeeze(0).cpu().numpy()
-        pred_moves_raw = pos_preds.squeeze(0).cpu().numpy()
-
-        pos_range_base = len(A)
-        pred_moves_clipped = [int(np.clip(p, 0, pos_range_base + k)) for k, p in enumerate(pred_moves_raw)]
+        if model.pos_cls:
+            # pos 分类头：logits (1,3,9) -> argmax 出合法位置
+            pred_moves_clipped = decode_pos_cls(pos_preds, self.num_a, self.num_b).squeeze(0).cpu().numpy().tolist()
+        else:
+            pred_moves_raw = pos_preds.squeeze(0).cpu().numpy()
+            pos_range_base = len(A)
+            pred_moves_clipped = [int(np.clip(p, 0, pos_range_base + k)) for k, p in enumerate(pred_moves_raw)]
 
         best_moves = [[int(pred_order_indices[k]), pred_moves_clipped[k]] for k in range(num_b)]
 
@@ -900,10 +974,12 @@ def _run_transformer_inference(TR_model, A_batch, B_batch, model_inference_indic
         sample_pos_preds = pos_preds[batch_idx].unsqueeze(0)
 
         pred_order_indices = sort_order(sample_order_logits).squeeze(0).cpu().numpy()
-        pred_moves_raw = sample_pos_preds.squeeze(0).cpu().numpy()
-
-        pos_range_base = len(A)
-        pred_moves_clipped = [int(np.clip(p, 0, pos_range_base + k)) for k, p in enumerate(pred_moves_raw)]
+        if TR_model.pos_cls:
+            pred_moves_clipped = decode_pos_cls(sample_pos_preds, TR_model.num_a, TR_model.num_b).squeeze(0).cpu().numpy().tolist()
+        else:
+            pred_moves_raw = sample_pos_preds.squeeze(0).cpu().numpy()
+            pos_range_base = len(A)
+            pred_moves_clipped = [int(np.clip(p, 0, pos_range_base + k)) for k, p in enumerate(pred_moves_raw)]
 
         moves_TR = [[int(pred_order_indices[k]), pred_moves_clipped[k]] for k in range(num_b)]
         tr_moves_map[original_idx] = moves_TR

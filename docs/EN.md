@@ -389,6 +389,10 @@ This model is primarily intended for analyzing the macroscopic statistical behav
 
 Our analysis characterizes the system's behavior in this steady-state regime and does not precisely capture the dynamics near absorbing or reflecting boundaries at very small values of **M**—for example, if all elements of **A** are completely eliminated after being matched by a subset of **B**, then subsequent insertions of **B** would cause elements from **B** to match among themselves.
 
+**Applicability of the mean-field analysis.** The derivations above should be read with two distinctions in mind:
+1. The removed-subsequence length $\mathbb{E}[d] = (m+5)/3$ and the post-match length $\mathbb{E}[|A'|] = (2|A|-2)/3$ are **conditional expectations** — they describe what happens *given that a match occurs* (which requires the inserted value to already be present in A). They are geometric properties of the matching rule itself and hold regardless of the dealing distribution.
+2. The matching probability $p$, the state-evolution model, and the $M = \Theta(\sqrt{n})$, $T = O(n^{3/2})$ results are **mean-field, large-$M$ asymptotics** that assume matches remain possible throughout the process ($p > 0$) — i.e. A and the remaining B share at least one value, or B has internal duplicates. Under fully uniform dealing (§Game Rules), **15.95% of hands are trivially zero-score**: A∩B = ∅ **and** B has no internal duplicates, so $p \equiv 0$ from the first insertion — no match can ever occur and no optimal strategy exists. These hands are excluded from the training dataset (the generator filters `max_score == 0`); they fall outside the applicability domain of this asymptotic analysis, which instead describes the macroscopic behavior on the remaining ~84% of hands where scoring is possible.
+
 
 
 
@@ -471,19 +475,21 @@ Assuming each sample requires approximately 10 bytes of storage, the total data 
 
 To estimate the real impact of matching, we employed probabilistic statistical analysis—specifically, Monte Carlo simulation—for the specific case where `length(A) = 6` and `length(B) = 3`.
 
+**Why fully uniform dealing.** The game rules (§Game Rules) define the deal as: draw 6 distinct values for A and 3 values for B (repetitions allowed), all uniformly from the 52-card deck. The Monte Carlo simulation must sample from this *actual game distribution* so that the branching factor it estimates describes the real decision tree the player faces. An earlier version of this analysis used a constrained dealer that forced B[0] ∈ A (intended to avoid trivially zero-score hands); that distribution does **not** match the rules, and it shifts probability mass toward shorter A (because B[0] is guaranteed matchable), underestimating the tree size. The simulation now uses fully uniform dealing. Note that under fully uniform dealing, 15.95% of hands have `max_score == 0` (A∩B = ∅ **and** B has no internal duplicates → no match is ever possible → any strategy scores 0); these are trivially zero-score hands with no optimal strategy. They are **excluded from the training dataset** (the generator filters `max_score == 0` to avoid feeding the model label noise from hands where every strategy is equally "correct"), but they are **kept in this Monte Carlo simulation** — the simulation measures the raw probability distribution of A's length under random play, and the "no match" outcome (A grows to length 7) is a legitimate part of that distribution, not noise to be filtered.
+
 In each trial:
-- Random arrays A (length 6) and B (length 3) are generated.
+- Random arrays A (length 6, distinct) and B (length 3, repetitions allowed) are generated via `deal_cards_tool`, now performing fully uniform dealing (no A∩B constraint).
 - One card is randomly selected from B (without replacement) and inserted at a random valid position in A.
 - The `simulate_insertion_tool` function is called to perform the insertion and handle any resulting matches.
 
 - This process is repeated **twice**: the second insertion operates on the updated A and reduced B from the first step.
 - We record the third return value of `simulate_insertion_tool`—the new length of A after matching.
 
-This entire procedure was repeated **20 million times** (`total_times = 20,000,000`) for statistical robustness. Below is the Python-like pseudocode used:
+This entire procedure was repeated **2 million times** per seed across three seeds (6M trials total) for statistical robustness; the results below are stable to three decimal places across seeds. Below is the Python-like pseudocode used:
 
 ```python
 {
-    A, B = get_A_and_B_random()
+    A, B = deal_cards_tool()   # A: 6 distinct; B: 3 cards, fully uniform
 
     card = random.choice(B)
     pos = random.randint(0, 6)
@@ -498,30 +504,30 @@ This entire procedure was repeated **20 million times** (`total_times = 20,000,0
 }
 ```
 
-#### Simulation Results (20M trials):
+#### Simulation Results (fully uniform dealer, 2M trials × 3 seeds):
 
 **Distribution of A's length after the first insertion (`A1`):**
-- `length(A1) = 0`: 559,058 times (2.80%)  
-- `length(A1) = 1`: 1,112,357 times (5.56%)  
-- `length(A1) = 2`: 1,669,068 times (8.35%)  
-- `length(A1) = 3`: 2,216,588 times (11.08%)  
-- `length(A1) = 4`: 2,775,405 times (13.88%)  
-- `length(A1) = 5`: 3,333,920 times (16.67%)  
-- `length(A1) = 7`: 8,333,604 times (41.67%)  
+- `length(A1) = 0`: 1.79%  
+- `length(A1) = 1`: 3.58%  
+- `length(A1) = 2`: 5.36%  
+- `length(A1) = 3`: 7.15%  
+- `length(A1) = 4`: 8.89%  
+- `length(A1) = 5`: 10.74%  
+- `length(A1) = 7`: 62.48%  
 
-**Expected value of `length(A1)`: 4.8603**
+**Expected value of `length(A1)`: 5.6241**
 
 **Distribution of A's length after the second insertion (`A2`):**
-- `length(A2) = 0`: 689,171 times (3.45%)  
-- `length(A2) = 1`: 1,746,955 times (8.73%)  
-- `length(A2) = 2`: 2,511,990 times (12.56%)  
-- `length(A2) = 3`: 3,001,901 times (15.01%)  
-- `length(A2) = 4`: 3,202,618 times (16.01%)  
-- `length(A2) = 5`: 3,129,061 times (15.65%)  
-- `length(A2) = 6`: 3,434,722 times (17.17%)  
-- `length(A2) = 8`: 2,283,582 times (11.42%)  
+- `length(A2) = 0`: 2.16%  
+- `length(A2) = 1`: 5.66%  
+- `length(A2) = 2`: 8.42%  
+- `length(A2) = 3`: 10.52%  
+- `length(A2) = 4`: 11.93%  
+- `length(A2) = 5`: 12.69%  
+- `length(A2) = 6`: 14.36%  
+- `length(A2) = 8`: 34.26%  
 
-**Expected value of `length(A2)`: 4.1555**
+**Expected value of `length(A2)`: 5.2544**
 
 > **Note**: We only perform **two** `simulate_insertion_tool` calls per trial because:
 > - After the first insertion, B has 2 elements left.
@@ -530,8 +536,8 @@ This entire procedure was repeated **20 million times** (`total_times = 20,000,0
 
 The number of insertion positions available at each step depends on the current length of A:
 - First insertion: `length(A) + 1 = 6 + 1 = 7` possible positions.
-- Second insertion: on average `E[length(A1)] + 1 ` positions.
-- Third insertion: on average `E[length(A2)] + 1 ` positions.
+- Second insertion: on average `E[length(A1)] + 1 = 5.6241 + 1 = 6.6241` positions.
+- Third insertion: on average `E[length(A2)] + 1 = 5.2544 + 1 = 6.2544` positions.
 
 Thus, the estimated **total number of decision paths** (i.e., sequences of insertion choices) is approximately:
 
@@ -539,9 +545,9 @@ $$
 \left( ( \text{length}(A) + 1 ) \cdot \left( E[\text{length}(A_1)] + 1 \right) \cdot \left( E[\text{length}(A_2)] + 1 \right) \right) \cdot P(13, 6) \cdot 13^3
 $$
 
-Plugging in the values: (7 * 5.86 * 5.16) ≈ 211.5
+Plugging in the values: (7 * 6.62 * 6.25) ≈ 290.1
 
-> **Note:** The factors in the product above capture only the *insertion-position* choices at each level; they do **not** include the *card-selection* factor (which B card to play first). Moreover, they rely on the mean-field replacement $E[(l_1+1)(l_2+1)] \approx (E[l_1]+1)(E[l_2]+1)$, which underestimates the true count because shorter $A_1$ also implies fewer positions at the next level (positive correlation). Exhaustively counting all decision sequences with the actual matching simulation (2,000 random instances) yields an average of ≈ **1,360 decision paths per instance**—several times larger than the position-only estimate of 211.5.
+> **Note:** The factors in the product above capture only the *insertion-position* choices at each level; they do **not** include the *card-selection* factor (which B card to play first). Moreover, they rely on the mean-field replacement $E[(l_1+1)(l_2+1)] \approx (E[l_1]+1)(E[l_2]+1)$, which underestimates the true count because shorter $A_1$ also implies fewer positions at the next level (positive correlation). Exhaustively counting all decision sequences with the actual matching simulation (2,000 random instances under the earlier constrained dealer) yielded an average of ≈ **1,360 decision paths per instance**—several times larger than the position-only estimate; under fully uniform dealing the position-only estimate rises to ≈ 290 (from 211.5 under the constrained dealer), and the exhaustive count is expected to rise proportionally, though it has not been re-measured at scale under the new distribution.
 
 Compare this to the static no-matching case, which had $\binom{9}{3} = 84$ final arrangements. The ratio is:
 1,360/84 ≈ 16
@@ -610,11 +616,11 @@ The exact-score decision variant `CARD_GAME_DEC_EQ` is NP-complete, which alread
 
 ### Discussion on Algorithm Optimization / Proposal of Surrogate Modeling
 
-**Caching (Memoization):**  
-The combinatorial explosion of the decision space leads to an extremely large search space. We have already demonstrated that even for a small-scale instance with `length(A) = 6` and `length(B) = 3`, the decision space (measured as the number of decision paths) remains enormous. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B)))`, which collapses many insertion orders that converge to the same state. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the number of visited states drops from ~1900 to ~290 per instance (≈6×) and end-to-end runtime improves ~1.6× at this scale (of which the `dict.fromkeys` value-deduplication contributes only ~1.1×, the memoization itself ~1.5×). The gain grows with the length of B.
+**Top-Down: Memoization:**
+The combinatorial explosion of the decision space leads to an extremely large search space. We have already demonstrated that even for a small-scale instance with `length(A) = 6` and `length(B) = 3`, the decision space (measured as the number of decision paths) remains enormous. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B)))`, which collapses many insertion orders that converge to the same state. Memoization is the top-down implementation of dynamic programming—it caches each computed state on demand and reuses it the next time the same state is reached. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the number of visited states drops from ~1900 to ~290 per instance (≈6×) and end-to-end runtime improves ~1.6× at this scale (of which the `dict.fromkeys` value-deduplication contributes only ~1.1×, the memoization itself ~1.5×). The gain grows with the length of B.
 
-**Dynamic Programming (DP):**  
-The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is in principle applicable. However, an explicit bottom-up DP table is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table. The recursive search therefore adopts memoization instead, which is the top-down counterpart of DP and explores only the reachable states (the ~1900→~290 reduction above).
+**Why Not Bottom-Up: Tabulation:**
+The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is applicable. The question is only which implementation direction. An explicit bottom-up DP table (tabulation) is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table—most of it corresponding to states no real input ever reaches. The recursive search therefore adopts the top-down direction instead, which explores only the reachable states (the ~1900→~290 reduction above) and pays nothing for the unreachable ones.
 
 **Pruning / Heuristic Methods:**  
 Based on our understanding of the matching rules employed in `simulate_insertion_tool`, heuristic methods can indeed be leveraged for optimization at certain scales to prune recursive branches. To this end, I introduced a feature called `future_score`, which enables such pruning. The specific implementation details are elaborated in the genetic algorithm section.
@@ -636,7 +642,6 @@ During this process, the `Recursive_StrategyAndScore` algorithm generates output
 **Software:**
 
 - Operating System (OS): Windows 11  
-- IDE: PyCharm  
 - Version Control: Git  
 - Environment Management: uv  
 - Python Version: 3.13.14  

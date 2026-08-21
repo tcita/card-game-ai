@@ -27,6 +27,7 @@ sys.path.insert(0, PROJECT)
 import AI_algorithm.Trans as _T
 from AI_algorithm.Trans import TransformerMovePredictor, build_enhanced_features
 from AI_algorithm.tool.tool import deal_cards_tool
+from AI_algorithm.brute_force import recursive_StrategyAndScore
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -36,10 +37,10 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset, input_dim=7, shared_pos=False, set_pool=False):
+def load_model(path, preset, input_dim=7, shared_pos=False, set_pool=False, pos_cls=False):
     cfg = ARCH_PRESETS[preset]
     model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1,
-                                     b_shared_pos=shared_pos, b_set_pool=set_pool, **cfg)
+                                     b_shared_pos=shared_pos, b_set_pool=set_pool, pos_cls=pos_cls, **cfg)
     model.load_state_dict(torch.load(path, map_location=device))
     model.to(device).eval()
     return model
@@ -59,8 +60,13 @@ def predict_moves(model, A, B, input_dim=7):
     with torch.no_grad():
         order_logits, pos_preds = model(inp)
     order = torch.argsort(order_logits.squeeze(0)[:, 0], descending=True).cpu().numpy()
-    pos_raw = pos_preds.squeeze(0).cpu().numpy()
-    moves = [[int(order[k]), int(np.clip(pos_raw[k], 0, 6 + k))] for k in range(3)]
+    if getattr(model, 'pos_cls', False):
+        from AI_algorithm.Trans import decode_pos_cls
+        pos = decode_pos_cls(pos_preds, 6, 3).squeeze(0).cpu().numpy().tolist()
+    else:
+        pos_raw = pos_preds.squeeze(0).cpu().numpy()
+        pos = [int(np.clip(pos_raw[k], 0, 6 + k)) for k in range(3)]
+    moves = [[int(order[k]), pos[k]] for k in range(3)]
     if sigma is not None:
         moves = [[int(sigma[m[0]]), m[1]] for m in moves]
     return moves
@@ -83,8 +89,12 @@ def measure_consistency(model, n, input_dim=7):
     full_consist = 0
     total_pairs = 0
     consist_pairs = 0
-    for _ in range(n):
+    counted = 0
+    while counted < n:
         A, B = deal_cards_tool()
+        max_score, _ = recursive_StrategyAndScore(A, B)
+        if max_score == 0:  # 滤平凡 0 分样本，与训练/评测协议一致
+            continue
         perms = list({tuple(p) for p in itertools.permutations(range(3))})  # 6 种索引排列
         outputs = []
         for perm in perms:
@@ -102,6 +112,7 @@ def measure_consistency(model, n, input_dim=7):
                     pair_ok += 1
         if pair_ok == k * (k - 1) // 2:
             full_consist += 1
+        counted += 1
     full = full_consist / n if n else 0.0
     avg = consist_pairs / total_pairs if total_pairs else 0.0
     return full, avg
@@ -119,6 +130,8 @@ def main():
     ap.add_argument("--set-pool", action="store_true", help="方案B：B 行集合池化架构")
     ap.add_argument("--canonicalize", action="store_true",
                     help="推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套；结构置换不变）")
+    ap.add_argument("--pos-cls", action="store_true",
+                    help="模型用 pos 分类头（加载 pos_cls 训练的模型时配套）")
     args = ap.parse_args()
 
     _T.use_future_score = args.future_score
@@ -129,7 +142,7 @@ def main():
         return
 
     model = load_model(args.model, args.preset, input_dim=args.dim, shared_pos=args.shared_pos,
-                       set_pool=args.set_pool)
+                       set_pool=args.set_pool, pos_cls=args.pos_cls)
     print("device:", device, "| model:", os.path.basename(args.model), "| preset:", args.preset, "| n:", args.n)
 
     full, avg = measure_consistency(model, args.n, input_dim=args.dim)
