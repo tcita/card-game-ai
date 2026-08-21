@@ -85,16 +85,30 @@ class PositionalEncoding(nn.Module):
         #使用 register_buffer 将 pe 注册为模型的缓冲区。
         self.register_buffer('pe', pe)
 
-    def forward(self, x):
+    def forward(self, x, b_shared_pos=False, num_a=6, num_b=3, b_val_pos=None):
         # 向量x逐元素加上位置编码的当前输入长度切片,广播机制会调整张量的形状使得能够相加
-        x = x + self.pe[:, :x.size(1)]
+        pe = self.pe[:, :x.size(1)]
+        if b_shared_pos:
+            # B 行（后 num_b 行）共享同一位置编码（取 num_a 处的位置），
+            # 使模型无法靠绝对位置区分 B 元素，只能依赖特征内容 -> 排列不变
+            pe_a = self.pe[:, :num_a].expand(x.size(0), num_a, -1)
+            shared = self.pe[:, num_a:num_a + 1].expand(x.size(0), num_b, -1)
+            pe = torch.cat([pe_a, shared], dim=1)
+        elif b_val_pos is not None:
+            # B 行用"值排序位置"：b_val_pos[b,i] = B 元素 i 的排位（0最小），
+            # 由内容决定 -> 排列下不变，且 B 元素有独立可区分位置（质量）
+            pe_a = self.pe[:, :num_a].expand(x.size(0), num_a, -1)
+            pe_b = self.pe[0, num_a:num_a + num_b][b_val_pos]  # (B,3,d)
+            pe = torch.cat([pe_a, pe_b], dim=1)
+        x = x + pe
         return self.dropout(x)
 
 
 
 class TransformerMovePredictor(nn.Module):
-    def __init__(self, input_dim=6, d_model=128, nhead=8, num_encoder_layers=3,
-                 dim_feedforward=512, dropout=0.1, num_a=6, num_b=3):
+    def __init__(self, input_dim=7, d_model=128, nhead=8, num_encoder_layers=3,
+                 dim_feedforward=512, dropout=0.1, num_a=6, num_b=3,
+                 b_shared_pos=False, b_set_pool=False):
         super(TransformerMovePredictor, self).__init__()
         # 验证传入的 num_a 和 num_b 是否符合预期
         if num_a != 6 or num_b != 3:
@@ -103,6 +117,8 @@ class TransformerMovePredictor(nn.Module):
 
         self.num_a = num_a
         self.num_b = num_b
+        self.b_shared_pos = b_shared_pos
+        self.b_set_pool = b_set_pool
         #  seq_len=6 + 3 = 9
         self.seq_len = num_a + num_b
         self.d_model = d_model
@@ -118,6 +134,20 @@ class TransformerMovePredictor(nn.Module):
 
         # 位置预测头：为每个元素预测其绝对位置或类别 (输出 num_b 个值)
         self.pos_head = nn.Linear(num_b * d_model, num_b)
+
+        # 方案 B：B 行集合池化（排列不变架构）
+        # B 元素用共享 MLP 编码（等变、无位置），池化成集合上下文；输出靠元素自身+不变上下文
+        if b_set_pool:
+            self.b_embed = nn.Linear(input_dim, d_model)
+            self.combine = nn.Linear(2 * d_model, d_model)
+            # 方案 B 的 order/pos head：对 B 元素逐行共享权重，避免展平绑定输入序
+            # order_logits 语义 (B, 元素, 步)：第 i 步选 B 元素 j 的分数（CrossEntropy dim1=元素）
+            self.b_attr = nn.Linear(d_model, d_model)      # 每行 B 元素的属性编码
+            self.step_embed = nn.Embedding(num_b, d_model) # 隐式步序 query（0,1,2）
+            self.step_qproj = nn.Linear(d_model, d_model)  # 步 query 投影
+            self.step_kproj = nn.Linear(d_model, d_model)  # 元素 key 投影
+            self.step_scale = math.sqrt(d_model)
+            self.pos_elem = nn.Linear(d_model, 1)          # 每元素的位置预测
 
         # 定义类别嵌入层，创建查找表,用于区分两种不同类型(输入来自A或者B)的输入
         self.type_embed = nn.Embedding(2, d_model)
@@ -145,11 +175,92 @@ class TransformerMovePredictor(nn.Module):
         self.order_head.bias.data.zero_()
         self.pos_head.weight.data.uniform_(-initrange, initrange)
         self.pos_head.bias.data.zero_()
+        if self.b_set_pool:
+            self.b_embed.weight.data.uniform_(-initrange, initrange)
+            self.b_embed.bias.data.zero_()
+            self.combine.weight.data.uniform_(-initrange, initrange)
+            self.combine.bias.data.zero_()
+            self.b_attr.weight.data.uniform_(-initrange, initrange)
+            self.b_attr.bias.data.zero_()
+            self.step_embed.weight.data.uniform_(-initrange, initrange)
+            self.step_qproj.weight.data.uniform_(-initrange, initrange)
+            self.step_qproj.bias.data.zero_()
+            self.step_kproj.weight.data.uniform_(-initrange, initrange)
+            self.step_kproj.bias.data.zero_()
+            self.pos_elem.weight.data.uniform_(-initrange, initrange)
+            self.pos_elem.bias.data.zero_()
+
+    def _forward_set_pool(self, src, src_mask=None, src_key_padding_mask=None):
+        """方案 B：B 行集合池化，结构上强制排列不变。
+        - B 元素用共享 MLP 编码为等变表示，直接进主序列（3 个 B token，共享位置编码）
+        - B 元素与 A 全交互保留（无信息瓶颈）
+        - 输出时排列等变 head（逐行共享权重），结构性保证排列不变
+        => 任意 B 排列下，同一 B 元素输出不变（排列不变成立）
+        """
+        batch = src.size(0)
+        a_feat = src[:, :self.num_a]                     # (B,6,in)
+        b_feat = src[:, self.num_a:]                     # (B,3,in)
+
+        # B: 共享 MLP 编码（排列等变，无绝对位置意义）
+        b_embed = self.b_embed(b_feat) * math.sqrt(self.d_model)   # (B,3,d)
+
+        # A: 输入嵌入
+        a_embed = self.input_embed(a_feat) * math.sqrt(self.d_model)  # (B,6,d)
+
+        # 类型嵌入：A 为 0，B 元素为 1
+        a_type = self.type_embed(torch.zeros(batch, self.num_a, dtype=torch.long, device=src.device))
+        b_type = self.type_embed(torch.ones(batch, self.num_b, dtype=torch.long, device=src.device))
+
+        # B 行位置：默认共享（排列不变）；若特征含值身份列（第 6 列 val/13），
+        # 用值排序位置（由内容决定 -> 排列不变，且 B 元素可区分 -> 保质量）
+        b_val_pos = None
+        if src.size(-1) >= 7:
+            b_vals = b_feat[:, :, 6]                       # (B,3) 值身份
+            # 并列值给相同排位（同值元素互换不影响位置），保持排列不变
+            order = torch.argsort(torch.argsort(b_vals, dim=1, stable=True), dim=1)  # 0..2
+            b_val_pos = order
+
+        # 主序列 = A(6) + B元素(3)
+        seq = torch.cat([a_embed + a_type, b_embed + b_type], dim=1)   # (B,9,d)
+        seq = self.pos_encoder(seq, b_shared_pos=(b_val_pos is None),
+                               num_a=self.num_a, num_b=self.num_b, b_val_pos=b_val_pos)
+        memory = self.transformer_encoder(seq, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
+
+        a_ctx = memory[:, :self.num_a]          # (B,6,d)
+        b_ctx = memory[:, self.num_a:]          # (B,3,d) B 元素上下文（与 A 交互后，共享位置 => 等变）
+
+        # 关键：b_ctx 因共享位置而排列等变，但等变 head 收到的是"带顺序"的等变表示。
+        # 这里做集合增强：把 B 元素上下文集合池化后再拼回，强化集合级信息（min/max/mean）
+
+        # 每个 B 元素表示 = 自身上下文 + A 汇总（均排列等变/不变）
+        a_pool = a_ctx.mean(dim=1, keepdim=True).expand(-1, self.num_b, -1)  # (B,3,d)
+        b_final = self.combine(torch.cat([b_ctx, a_pool], dim=-1))   # (B,3,d)
+
+        # 排列等变 head：逐行共享权重（b_final 行=B元素，排列下等变）
+        attr = self.b_attr(b_final)                                   # (B,3,d)
+        # 集合中心化：attr_j - mean(attr) 显式给出"元素 j 相对集合"信息（排列等变），
+        # 帮助 order 打分建模元素间相对大小/关系
+        attr_c = attr - attr.mean(dim=1, keepdim=True)                # (B,3,d)
+        # 点积注意力打分：score[b, s, j] = <step_q_s, key_j> / sqrt(d)
+        # 排列下 attr 行置换 -> key 行置换 -> score 元素列置换（等变）
+        q = self.step_qproj(self.step_embed(torch.arange(self.num_b, device=src.device)))  # (3,d)
+        k = self.step_kproj(attr_c)                                   # (B,3,d)
+        # q: (B,步,d) <- (3,d) 广播; k: (B,元素,d)
+        score = torch.bmm(q.unsqueeze(0).expand(batch, -1, -1), k.transpose(1, 2)) / self.step_scale  # (B,步,元素)
+        # CrossEntropyLoss((B,3,3), (B,3)) 要求 dim1=元素、dim2=步 -> transpose
+        order_logits = score.transpose(1, 2)                          # (B,元素,步)
+
+        # pos：每个 B 元素一个位置值（行=B元素，排列等变，与 pos_target 行对齐）
+        pos_preds = self.pos_elem(attr).squeeze(-1)                   # (B,3)
+        return order_logits, pos_preds
 
     def forward(self, src, src_mask=None, src_key_padding_mask=None):
         # 确保输入数据维度
         if src.dim() == 2:
             src = src.unsqueeze(-1)  # (批处理大小, 每个样本的长度, 1)
+
+        if self.b_set_pool:
+            return self._forward_set_pool(src, src_mask, src_key_padding_mask)
 
         #使用线性层 (input_embed) 将原始的输入特征 (src) 从 input_dim 维度投影到模型的内部维度 d_model。
         # 然后乘以 math.sqrt(self.d_model) 目的是为了在后续加入位置编码和进行注意力计算时，保持向量的尺度适当
@@ -163,7 +274,7 @@ class TransformerMovePredictor(nn.Module):
 
         # 逐元素相加词嵌入和类型嵌入形成嵌入向量,这个向量会作为PositionalEncoding中的forward的参数x,来调用forward
         embedded = input_embedded + type_embedded
-        embedded = self.pos_encoder(embedded)
+        embedded = self.pos_encoder(embedded, b_shared_pos=self.b_shared_pos, num_a=self.num_a, num_b=self.num_b)
 
         # 根据嵌入向量返回所有单词的深层上下文表示的张量  memory shape: (batch_size, seq_len=9, d_model)
         memory = self.transformer_encoder(embedded, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
@@ -245,7 +356,8 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
             z_score,
             relative_position,
             min_max_scaled,
-            intersection_size / num_a
+            intersection_size / num_a,
+            val / 13.0
         ])
 
     for i, val in enumerate(B):
@@ -253,9 +365,12 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
         position_in_A = positions_in_A.get(val, -1)
         relative_position_in_A = position_in_A / num_a if position_in_A >= 0 else -0.1
         is_extreme = 1.0 if (val == B_min or val == B_max) else 0.0
-        remaining_B = B[i + 1:] if i < len(B) - 1 else []
-        future_score = calculate_future_score_default(A, remaining_B)
-        future_score_ratio = future_score / total_sum if total_sum > 0 else 0
+        if use_future_score:
+            remaining_B = B[i + 1:] if i < len(B) - 1 else []
+            future_score = calculate_future_score_default(A, remaining_B)
+            future_score_ratio = future_score / total_sum if total_sum > 0 else 0
+        else:
+            future_score_ratio = 0.0
 
         enhanced_sequence.append([
             val / B_sum,
@@ -263,18 +378,27 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
             is_in_A,
             relative_position_in_A,
             B_duplicates / num_b,
-            is_extreme
+            is_extreme,
+            val / 13.0
         ])
 
     return np.array(enhanced_sequence, dtype=np.float32)
 
 
-def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False):
+def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False, fixed_sigma=None,
+                             canonicalize_b=False):
     """
     数据预处理：构建输入序列和目标输出，添加特征工程。
 
     permute_b=True 时启用置换增强：对 B 施加随机置换 sigma，并按 sigma 同步
     重映射特征与 order/pos 标签，使模型对所有 B 排列等价（训练时每 epoch 变化）。
+    canonicalize_b=True 时启用输入规范化：sigma = argsort(B)（稳定升序），
+    把任意 B 排列确定性映射到同一升序输入。future_score 随之在升序顺序上算
+    （消除"特征内容级依赖书写顺序"的病根），且任意排列→同一输入→结构上置换不变。
+    canonicalize_b 与 permute_b 互斥（前者确定性、后者随机）。
+    fixed_sigma 指定排列时用它（一致性正则的第二个排列），否则随机。
+    返回 (input_sequence, order_target, pos_target, pos_ties, sigma, inv)，
+    sigma/inv 用于把输出逆映射回原始 B 索引空间（一致性正则用）。
     """
 
     A = sample["A"]
@@ -283,12 +407,22 @@ def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False):
 
     if len(A) != num_a or len(B) != num_b:
         print(f"Warning: Skipping sample with A={A}, B={B} due to unexpected length (expected A:{num_a}, B:{num_b}).")
-        return None, None, None
+        return None, None, None, None, None, None
 
-    # 置换增强：随机重排 B，并把 best_moves 中的索引映射到新的下标空间
-    if permute_b:
-        sigma = list(range(num_b))
-        random.shuffle(sigma)
+    # 置换增强 / 输入规范化：重排 B 并把 best_moves 中的索引映射到新的下标空间
+    if canonicalize_b:
+        # 确定性值排序：任意 B 排列都映射到同一升序输入 -> 结构性置换不变
+        sigma = list(np.argsort(np.asarray(B), kind='stable'))
+    elif permute_b:
+        if fixed_sigma is not None:
+            sigma = list(fixed_sigma)
+        else:
+            sigma = list(range(num_b))
+            random.shuffle(sigma)
+    else:
+        sigma = None
+
+    if sigma is not None:
         inv = [0] * num_b
         for k in range(num_b):
             inv[sigma[k]] = k
@@ -297,14 +431,35 @@ def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False):
 
     input_sequence = build_enhanced_features(A, B, num_a, num_b)
 
+    # tie-aware order 目标（可选）：sample 带 best_orders 时，每步从全部最优 order 里
+    # 随机采样一个作为 order 标签（与 pos_map[order] 配对），避免被单条任意平局顺序带偏
     order_target = np.array([move[0] for move in best_moves], dtype=np.int64)
     pos_target = np.array([move[1] for move in best_moves], dtype=np.float32)
+    pos_ties = sample.get("pos_ties")
+
+    best_orders = sample.get("best_orders")
+    pos_map = sample.get("pos_map")
+    if best_orders and pos_map:
+        sampled_order = random.choice(best_orders)  # 原始 B 索引空间 [o0,o1,o2]
+        # pos 位置是相对插入后的 A 的索引，不随 B 排列变化，直接取该 order 的合法位置集
+        pos_ties = pos_map.get(",".join(str(o) for o in sampled_order))
+        # order 标签：permute_b/canonicalize_b 时需把原始索引映射到重排后的 B 下标
+        order_target = np.array([inv[o] for o in sampled_order], dtype=np.int64) if (permute_b or canonicalize_b) \
+            else np.array(sampled_order, dtype=np.int64)
+
+    if pos_ties is not None:
+        # 注意：pos 位置是相对插入后的 A 的索引，不随 B 排列变化；只 remap order 行
+        pos_ties = [[int(p) for p in tup] for tup in pos_ties]
 
     if len(set(order_target)) != num_b:
         print(f"Warning: Skipping sample with invalid order target in best_moves: {order_target}")
-        return None, None, None
+        return None, None, None, None, None, None
 
-    result = (input_sequence, order_target, pos_target)
+    if not permute_b and not canonicalize_b:
+        sigma = list(range(num_b))
+        inv = list(range(num_b))
+
+    result = (input_sequence, order_target, pos_target, pos_ties, sigma, inv)
 
     return result
 
@@ -315,6 +470,17 @@ import signal
 stop_training = False
 # 置换增强开关：训练时对 B 施加随机置换（由 run_train_transformer.py 或直接赋值开启）
 permute_b = False
+# future_score 特征开关：True 保留（原始），False 归零（移除该列信息）
+use_future_score = False
+# 输入规范化开关：训练(canonicalize_b)/推理时把 B 确定性升序，结构上保证置换不变。
+# 推理侧各 predict 函数检查此开关；训练侧由 train_model(canonicalize_b=) 控制。
+canonicalize_inference = False
+
+
+def canonical_sigma(B):
+    """返回使 B 升序的稳定索引排列 sigma（B[sigma] 升序）。
+    B 内无重复值时是干净双射；有重复时同值元素保持原相对序（仍置换等价）。"""
+    return list(np.argsort(np.asarray(B), kind='stable'))
 
 
 def signal_handler(sig, frame):
@@ -341,18 +507,35 @@ def lr_warmup(epoch, lr_max, warmup_epochs):
         return lr_max
 
 
+def _log(msg, log_file=None):
+    """日志同时输出到 stdout 和（可选）文件，带时间戳。"""
+    print(msg)
+    if log_file:
+        try:
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        except OSError as e:
+            print(f"[log] 写入日志文件失败: {e}")
+
+
 def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/transformer_move_predictor_6x3.pth",
                 num_a=6, num_b=3, warmup_epochs=10, lr_max=0.0001, lr_min=0.0000005,
                 patience=10, min_delta=0.01, d_model=512, nhead=8,
                 num_encoder_layers=6, dim_feedforward=2048, dropout=0.1, permute_b=False,
-                pos_weight=1.0):
+                pos_weight=1.0, log_file=None, b_shared_pos=False, b_set_pool=False,
+                consist_lambda=0.0, consist_ramp_epochs=2, canonicalize_b=False):
+    """置换一致性正则：
+    - consist_lambda>0 时，batch 内每个样本用两种随机 B 排列各前向一次，
+      输出逆映射回原始 B 索引空间后做一致性损失（order 用 softmax 对称 KL，pos 用 MSE）。
+    - 前 consist_ramp_epochs 个 epoch 只用监督项，之后 ramp 到 λ（避免过早拉齐未成形预测）。
+    """
     # 添加GPU信息检查
     if torch.cuda.is_available():
-        print(f"GPU: {torch.cuda.get_device_name(0)}")
-        print(f"GPU总内存: {torch.cuda.get_device_properties(0).total_memory / 1024 ** 3:.2f} GB")
-        print(f"CUDA版本: {torch.version.cuda}")
+        _log(f"GPU: {torch.cuda.get_device_name(0)}", log_file)
+        _log(f"GPU总内存: {torch.cuda.get_device_properties(0).total_memory / 1024 ** 3:.2f} GB", log_file)
+        _log(f"CUDA版本: {torch.version.cuda}", log_file)
     else:
-        print("警告: 未检测到可用的GPU!")
+        _log("警告: 未检测到可用的GPU!", log_file)
 
     global stop_training
 
@@ -360,14 +543,22 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    # 初始化模型，修改input_dim为6
-    model = TransformerMovePredictor(input_dim=6, d_model=d_model, nhead=nhead,
+    # 初始化模型
+    model = TransformerMovePredictor(input_dim=7, d_model=d_model, nhead=nhead,
                                      num_encoder_layers=num_encoder_layers,
                                      dim_feedforward=dim_feedforward, dropout=dropout,
-                                     num_a=num_a, num_b=num_b).to(device)
+                                     num_a=num_a, num_b=num_b, b_shared_pos=b_shared_pos,
+                                     b_set_pool=b_set_pool).to(device)
 
-    print("模型参数量:", sum(p.numel() for p in model.parameters() if p.requires_grad))
-    print("模型是否在GPU上:", next(model.parameters()).is_cuda)
+    _log(f"模型参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad)}", log_file)
+    _log(f"模型是否在GPU上: {next(model.parameters()).is_cuda}", log_file)
+    _log(f"训练样本数: {len(train_data)} | epochs: {epochs} | batch_size: {batch_size} | "
+         f"lr_max: {lr_max} | lr_min: {lr_min} | warmup: {warmup_epochs} | "
+         f"patience: {patience} | min_delta: {min_delta} | permute_b: {permute_b} | "
+         f"pos_weight: {pos_weight} | d_model: {d_model} | layers: {num_encoder_layers} | "
+         f"canonicalize_b: {canonicalize_b} | consist_lambda: {consist_lambda} | "
+         f"consist_ramp: {consist_ramp_epochs} | b_shared_pos: {b_shared_pos} | "
+         f"b_set_pool: {b_set_pool}", log_file)
 
     optimizer = optim.AdamW(model.parameters(), lr=lr_max, weight_decay=0.01)
 
@@ -387,8 +578,9 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
     # checkpoint 路径：最佳模型 + 每 epoch 最新模型
     best_ckpt_path = model_path + ".best.pt"
     latest_ckpt_path = model_path + ".latest.pt"
-    print(f"最佳模型 checkpoint: {best_ckpt_path}")
-    print(f"最新模型 checkpoint: {latest_ckpt_path}")
+    _log(f"最佳模型 checkpoint: {best_ckpt_path}", log_file)
+    _log(f"最新模型 checkpoint: {latest_ckpt_path}", log_file)
+    _log(f"训练日志文件: {log_file}" if log_file else "", log_file)
 
     try:
         for epoch in range(epochs):
@@ -411,15 +603,38 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                     break
 
                 batch = train_data[i:i + batch_size]
-                inputs, order_targets, pos_targets = [], [], []
+                inputs, order_targets, pos_targets, pos_ties_batch = [], [], [], []
+                # 一致性正则：记录每个样本的两个排列 σ1/σ2（用于逆映射回原始 B 索引空间）
+                sigmas1, sigmas2, inputs2 = [], [], []
 
                 for sample in batch:
-                    input_seq, order_tgt, pos_tgt = prepare_data_transformer(sample, num_a=num_a, num_b=num_b, permute_b=permute_b)
+                    input_seq, order_tgt, pos_tgt, pos_ties, sigma1, inv1 = prepare_data_transformer(
+                        sample, num_a=num_a, num_b=num_b, permute_b=permute_b,
+                        canonicalize_b=canonicalize_b)
                     if input_seq is None:
                         continue
                     inputs.append(input_seq)
                     order_targets.append(order_tgt)
                     pos_targets.append(pos_tgt)
+                    pos_ties_batch.append(pos_ties)
+                    if consist_lambda > 0 and not permute_b and not canonicalize_b:
+                        # permute_b=False/canonicalize_b=False 时主排列未重排（σ=identity），
+                        # 需为一致性生成两个非平凡排列
+                        sigma1 = list(range(num_b))
+                        random.shuffle(sigma1)
+                    sigmas1.append(np.array(sigma1, dtype=np.int64))
+                    if consist_lambda > 0:
+                        sigma2 = list(range(num_b))
+                        random.shuffle(sigma2)
+                        sigmas2.append(np.array(sigma2, dtype=np.int64))
+                        seq2, *_ = prepare_data_transformer(
+                            sample, num_a=num_a, num_b=num_b, permute_b=True, fixed_sigma=sigma2)
+                        if seq2 is None:
+                            inputs2.append(None)
+                        else:
+                            inputs2.append(seq2)
+                    else:
+                        inputs2.append(None)
 
                 if not inputs:
                     continue
@@ -445,14 +660,60 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
 
                 # 计算损失
                 order_loss = order_criterion(order_logits, order_targets)
-                pos_loss = pos_criterion(pos_preds, pos_targets)
+
+                # tie-aware pos 目标：样本带 pos_ties 时用 min-MSE（朝最近合法位置元组回归）
+                tie_idx = [b for b, t in enumerate(pos_ties_batch) if t]
+                if tie_idx:
+                    # 向量化：把本批次的所有 pos_ties padding 成 (n, K_max, 3)，一次算出 min-MSE
+                    K_max = max(len(pos_ties_batch[b]) for b in tie_idx)
+                    n_tie = len(tie_idx)
+                    padded = torch.zeros(n_tie, K_max, 3, dtype=torch.float32, device=device)
+                    valid = torch.zeros(n_tie, K_max, dtype=torch.bool, device=device)
+                    for j, b in enumerate(tie_idx):
+                        t = pos_ties_batch[b]
+                        k = len(t)
+                        padded[j, :k] = torch.tensor(t, dtype=torch.float32, device=device)
+                        valid[j, :k] = True
+                    preds_tie = pos_preds[tie_idx]  # (n_tie, 3)
+                    mse_all = ((preds_tie.unsqueeze(1) - padded) ** 2).mean(dim=2)  # (n_tie, K_max)
+                    mse_all = torch.where(valid, mse_all, torch.full_like(mse_all, float('inf')))
+                    pos_loss = mse_all.min(dim=1).values.mean()
+                else:
+                    pos_loss = pos_criterion(pos_preds, pos_targets)
 
                 loss = order_loss + pos_weight * pos_loss
+
+                # 置换一致性正则：同一 (A,B) 的两种排列输出（逆映射回原始 B 索引空间）应一致
+                if consist_lambda > 0 and epoch >= consist_ramp_epochs:
+                    valid2 = [b for b, s2 in enumerate(inputs2) if s2 is not None]
+                    if valid2:
+                        inputs2_t = torch.FloatTensor(np.array([inputs2[b] for b in valid2])).to(device)
+                        order2, pos2 = model(inputs2_t)
+                        # ramp：λ 在 ramp_epochs 之后线性升至目标值
+                        lam = consist_lambda * min(1.0, (epoch - consist_ramp_epochs + 1) / max(1, epochs - consist_ramp_epochs))
+                        # 逆映射回原始 B 索引空间：order 元素维（dim1）和 pos 行都按 inv 重排
+                        kld = nn.KLDivLoss(reduction="batchmean", log_target=False)
+                        consist_terms = []
+                        for j, b in enumerate(valid2):
+                            inv1 = torch.tensor(np.argsort(sigmas1[b]), device=device)
+                            inv2 = torch.tensor(np.argsort(sigmas2[b]), device=device)
+                            o1 = order_logits[b][inv1]   # (3元素,3步)
+                            o2 = order2[j][inv2]
+                            p1 = torch.softmax(o1, dim=0)
+                            p2 = torch.softmax(o2, dim=0)
+                            # 对称 KL：KL(p1||p2) + KL(p2||p1)
+                            c = kld(torch.log(p1.clamp_min(1e-9)), p2) + kld(torch.log(p2.clamp_min(1e-9)), p1)
+                            ppos1 = pos_preds[b][inv1]
+                            ppos2 = pos2[j][inv2]
+                            c = c + nn.functional.smooth_l1_loss(ppos1, ppos2)
+                            consist_terms.append(c)
+                        consist_loss = torch.stack(consist_terms).mean()
+                        loss = loss + lam * consist_loss
 
                 # NaN/inf 防护：跳过非有限 loss 的批次，避免污染权重
                 if not torch.isfinite(loss):
                     optimizer.zero_grad()
-                    print(f"    [skip] batch {batch_count}: 非有限 loss={loss.item():.4e}，跳过该批次")
+                    _log(f"    [skip] batch {batch_count}: 非有限 loss={loss.item():.4e}，跳过该批次", log_file)
                     continue
 
                 loss.backward()
@@ -460,7 +721,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 if not torch.isfinite(grad_norm):
                     optimizer.zero_grad()
-                    print(f"    [skip] batch {batch_count}: 非有限梯度范数={grad_norm.item():.4e}，跳过该批次")
+                    _log(f"    [skip] batch {batch_count}: 非有限梯度范数={grad_norm.item():.4e}，跳过该批次", log_file)
                     continue
                 optimizer.step()
 
@@ -469,18 +730,18 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
 
                 # 每个batch的训练日志
                 if batch_count % 10 == 0:  # 每10个batch打印一次
-                    print(f"    Batch {batch_count}/{len(train_data)//batch_size}, Loss: {loss.item():.4f},LR: {new_lr:.7f}")
+                    _log(f"    Batch {batch_count}/{len(train_data)//batch_size}, Loss: {loss.item():.4f},LR: {new_lr:.7f}", log_file)
 
             avg_loss = total_loss / batch_count if batch_count > 0 else total_loss
-            print(f"Epoch {epoch + 1}/{epochs}, Average Loss: {avg_loss:.4f}, LR: {new_lr:.7f}")
+            _log(f"Epoch {epoch + 1}/{epochs}, Average Loss: {avg_loss:.4f}, LR: {new_lr:.7f}", log_file)
 
             # 发散检测：epoch 平均损失非有限值 -> 恢复最佳模型并停止
             if not math.isfinite(avg_loss):
-                print(f"Epoch {epoch + 1} 平均损失非有限值({avg_loss:.4e})，判定训练发散，恢复最佳模型并停止")
+                _log(f"Epoch {epoch + 1} 平均损失非有限值({avg_loss:.4e})，判定训练发散，恢复最佳模型并停止", log_file)
                 if best_model_state is not None:
                     model.load_state_dict(best_model_state)
                     torch.save(best_model_state, best_ckpt_path)
-                    print(f"已恢复并保存最佳模型至 {best_ckpt_path}")
+                    _log(f"已恢复并保存最佳模型至 {best_ckpt_path}", log_file)
                 break
 
             # 每 epoch 保存最新 checkpoint（覆盖写），保证中途中断/发散不丢进度
@@ -493,23 +754,23 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 # 保存当前最佳模型状态
                 best_model_state = model.state_dict().copy()
                 torch.save(best_model_state, best_ckpt_path)
-                print(f"发现新的最佳模型，损失值: {best_loss:.4f} (已保存至 {best_ckpt_path})")
+                _log(f"发现新的最佳模型，损失值: {best_loss:.4f} (已保存至 {best_ckpt_path})", log_file)
             else:  # 没有显著改善
                 patience_counter += 1
-                print(f"未发现显著改善，耐心计数: {patience_counter}/{patience}")
+                _log(f"未发现显著改善，耐心计数: {patience_counter}/{patience}", log_file)
 
                 if patience_counter >= patience:
-                    print(f"早停触发！连续 {patience} 个epoch无显著改善")
+                    _log(f"早停触发！连续 {patience} 个epoch无显著改善", log_file)
                     # 恢复到最佳模型状态
                     if best_model_state is not None:
                         model.load_state_dict(best_model_state)
                     break
 
     except KeyboardInterrupt:
-        print("\n训练手动中断，正在保存当前模型...")
+        _log("\n训练手动中断，正在保存当前模型...", log_file)
 
     except Exception as e:
-        print(f"\n训练过程中发生错误: {str(e)}")
+        _log(f"\n训练过程中发生错误: {str(e)}", log_file)
         import traceback
         traceback.print_exc()
 
@@ -519,12 +780,12 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
             # 如果触发了早停并有最佳模型，确保我们使用最佳模型
             if patience_counter >= patience and best_model_state is not None:
                 model.load_state_dict(best_model_state)
-                print("已加载训练过程中的最佳模型状态")
+                _log("已加载训练过程中的最佳模型状态", log_file)
 
             torch.save(model.state_dict(), model_path)
-            print(f"Transformer 模型已保存至 {model_path}")
+            _log(f"Transformer 模型已保存至 {model_path}", log_file)
         except Exception as save_error:
-            print(f"保存模型时发生错误: {str(save_error)}")
+            _log(f"保存模型时发生错误: {str(save_error)}", log_file)
 
     return model
 
@@ -537,7 +798,8 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
 
 
         # 特殊情况处理可以保留，但现在 A 的长度是 6
-        if not set(A) & set(B) and len(B) == len(set(B)):
+        # canonicalize 模式下不走快速路径：统一排序+unsort 才能保证置换一致
+        if not canonicalize_inference and not set(A) & set(B) and len(B) == len(set(B)):
             print("快速路径：A、B无交集且B无重复，返回默认策略")
             return [[0, 0], [1, 0], [2, 0]]
 
@@ -550,8 +812,17 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
         if len(A) != num_a or len(B) != num_b:
             raise ValueError(f" 期望输入 A 长度为 {num_a}, B 长度为 {num_b}, 但收到 A:{len(A)}, B:{len(B)}")
 
+        # 输入规范化：把 B 确定性升序后喂特征工程（future_score 随之在升序上算），
+        # 输出 order 相对升序 B，最后 unsort 回调用方传入的 B 空间
+        if canonicalize_inference:
+            sigma = canonical_sigma(B)
+            B_in = [B[s] for s in sigma]
+        else:
+            sigma = None
+            B_in = B
+
         # 特征计算：与训练阶段共用同一实现
-        input_sequence = build_enhanced_features(A, B, num_a, num_b)
+        input_sequence = build_enhanced_features(A, B_in, num_a, num_b)
         input_tensor = torch.FloatTensor(input_sequence).unsqueeze(0).to(device)
 
         with torch.no_grad():
@@ -564,6 +835,10 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
         pred_moves_clipped = [int(np.clip(p, 0, pos_range_base + k)) for k, p in enumerate(pred_moves_raw)]
 
         best_moves = [[int(pred_order_indices[k]), pred_moves_clipped[k]] for k in range(num_b)]
+
+        # unsort：order 相对升序 B_in，第 k 步处理的牌 = sigma[order[k]]（原 B 索引）
+        if canonicalize_inference:
+            best_moves = [[int(sigma[m[0]]), m[1]] for m in best_moves]
 
         # final_order = [move[0] for move in best_moves]
         # final_moves = [move[1] for move in best_moves]
@@ -826,6 +1101,9 @@ def train():
     加载训练数据并启动 Transformer(6x3) 训练过程
     """
     global permute_b
+    import os
+    # 日志默认写到仓库根目录 training.log（已在 .gitignore），可用 T.log_path 覆盖
+    log_file = globals().get("log_path") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "training.log")
 
     def load_jsonl_data(json_file_path):
         """
@@ -871,7 +1149,8 @@ def train():
     print("置换增强(permute_b):", permute_b)
     train_model(train_data, epochs=100, batch_size=2048, model_path=trans_path,
                 num_a=6, num_b=3, warmup_epochs=5, lr_max=0.0003, lr_min=0.0000001,
-                patience=12, min_delta=0.005, permute_b=permute_b, pos_weight=2.0)
+                patience=12, min_delta=0.005, permute_b=permute_b, pos_weight=2.0,
+                log_file=log_file)
 
 
 _BLACK_HOLE_SINK = None

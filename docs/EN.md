@@ -1030,11 +1030,7 @@ Because rotations are orthogonal (they preserve dot products), the dot product b
 
 Low-index frequencies oscillate fast and separate adjacent positions; high-index ones oscillate slowly and encode coarse global position. For a sequence of only 9 tokens this matters far less than in long sequences.
 
-**3. The lesson I actually took from this project — and how I would judge it today.**
 
-I initially assumed the encoding simply "gives the model order information," which sounds uniformly beneficial. It is not: order information is essential for **A** (the strategy is all about where to insert a B card), while for **B** the theoretical maximum score is permutation-invariant — order is, in principle, irrelevant.
-
-The Permutation Invariance Test (Section 15) shows the trained model is order-sensitive. But I want to be honest about what that does and does not prove: it shows this particular training run did not reach permutation invariance — it does not prove the Transformer architecture is incapable of it. Looking back, blaming the architecture's mathematical foundation is too presumptuous. The far more likely explanation is that I simply did not train the model well enough: an under-fit network takes the easiest shortcuts, and the order-dependent `future_score` feature is a very convenient shortcut that the true strategy does not require. Whether a better-trained Transformer would be permutation-invariant remains an open question — and leaving that question open is itself the lesson.
 
 ### Feature Engineering 
 

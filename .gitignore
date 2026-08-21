@@ -51,5 +51,16 @@ trained/transformer_move_predictor_6x3_v2.pth
 trained/transformer_move_predictor_6x3_v2.pth.best.pt
 trained/transformer_move_predictor_6x3_v2.pth.latest.pt
 
+# Experiment weights & checkpoints (exp_* 系列，~75MB each，不跟踪，只提交训练代码)
+trained/exp_*.pth
+trained/exp_*.pth.best.pt
+trained/exp_*.pth.latest.pt
+
+# tie-aware 实验数据集（由 prep_tie_pos.py 生成，200MB~1.3GB，不跟踪）
+AI_algorithm/json/data_tie*.jsonl
+
+# 训练日志目录（logs/<tag>.log，small_exp 产物）
+logs/
+
 # Eval plot output
 compare.png

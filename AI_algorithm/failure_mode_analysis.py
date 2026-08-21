@@ -25,6 +25,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(BASE)
 sys.path.insert(0, PROJECT)
 
+import AI_algorithm.Trans as _T
 from AI_algorithm.Trans import TransformerMovePredictor, build_enhanced_features, sort_order
 from AI_algorithm.brute_force import recursive_StrategyAndScore
 from AI_algorithm.tool.tool import deal_cards_tool, strategy_TrueScore
@@ -37,17 +38,19 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset):
+def load_model(path, preset, input_dim=7):
     cfg = ARCH_PRESETS[preset]
-    model = TransformerMovePredictor(input_dim=6, num_a=6, num_b=3, dropout=0.1, **cfg)
+    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1, **cfg)
     model.load_state_dict(torch.load(path, map_location=device))
     model.to(device).eval()
     return model
 
 
-def predict_order_pos(model, A, B, num_a=6, num_b=3):
+def predict_order_pos(model, A, B, num_a=6, num_b=3, input_dim=7):
     model.eval()
     feat = build_enhanced_features(A, B, num_a, num_b)
+    if input_dim < feat.shape[1]:
+        feat = feat[:, :input_dim]
     inp = torch.FloatTensor(feat).unsqueeze(0).to(device)
     with torch.no_grad():
         order_logits, pos_preds = model(inp)
@@ -68,7 +71,7 @@ def best_score_with_order(A, B, order):
     return best
 
 
-def analyze(model, n_hands, tag=""):
+def analyze(model, n_hands, tag="", input_dim=7):
     hits = order_errors = pos_errors = 0
     tied_size_list = []
     order_gap_list = []
@@ -86,7 +89,7 @@ def analyze(model, n_hands, tag=""):
                 best_orders.append(order)
         tied_size_list.append(len(best_orders))
 
-        order, pos_raw = predict_order_pos(model, A, B)
+        order, pos_raw = predict_order_pos(model, A, B, input_dim=input_dim)
         moves = [[int(order[k]), int(np.clip(pos_raw[k], 0, len(A) + k))] for k in range(len(B))]
         achieved = strategy_TrueScore(A, B, moves)
         achieved_list.append(achieved)
@@ -120,15 +123,20 @@ def main():
     ap.add_argument("model", nargs="?", default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
     ap.add_argument("--preset", default="v2")
     ap.add_argument("--n", type=int, default=300)
+    ap.add_argument("--dim", type=int, default=7, help="输入特征维度（旧模型6，新特征7）")
+    ap.add_argument("--future-score", action="store_true",
+                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
     args = ap.parse_args()
 
+    _T.use_future_score = args.future_score
+
     print("device:", device)
-    print("model:", args.model, "preset=", args.preset)
+    print("model:", args.model, "preset=", args.preset, "dim=", args.dim)
     if not os.path.exists(args.model):
         print(f"[skip] 模型不存在: {args.model}")
         return
-    model = load_model(args.model, args.preset)
-    analyze(model, args.n, args.model)
+    model = load_model(args.model, args.preset, input_dim=args.dim)
+    analyze(model, args.n, args.model, input_dim=args.dim)
 
 
 if __name__ == "__main__":

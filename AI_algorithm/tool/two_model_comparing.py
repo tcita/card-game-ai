@@ -30,6 +30,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(os.path.dirname(BASE))
 sys.path.insert(0, PROJECT)
 
+import AI_algorithm.Trans as _T
 from AI_algorithm.Trans import TransformerMovePredictor, build_enhanced_features, sort_order
 from AI_algorithm.brute_force import recursive_StrategyAndScore
 from AI_algorithm.tool.tool import deal_cards_tool, strategy_TrueScore
@@ -42,21 +43,33 @@ ARCH_PRESETS = {
 }
 
 
-def make_predictor(model_path, preset):
-    """从模型文件构造 (A,B) -> moves 的预测函数。"""
+def make_predictor(model_path, preset, input_dim=7, canonicalize=None):
+    """从模型文件构造 (A,B) -> moves 的预测函数。
+    canonicalize: None=跟随全局 _T.canonicalize_inference；True/False=强制开关。"""
     cfg = ARCH_PRESETS[preset]
-    model = TransformerMovePredictor(input_dim=6, num_a=6, num_b=3, dropout=0.1, **cfg)
+    model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1, **cfg)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.to(device).eval()
+    canon = canonicalize  # 闭包捕获；None 在 predict 里回退到全局
 
     def predict(A, B):
+        # 输入规范化：B 升序后喂特征，输出 unsort 回调用方 B 空间（结构置换不变）
+        do_canon = canon if canon is not None else _T.canonicalize_inference
+        sigma = None
+        if do_canon:
+            sigma = _T.canonical_sigma(B)
+            B = [B[s] for s in sigma]
         feat = build_enhanced_features(A, B, 6, 3)
+        if input_dim < feat.shape[1]:
+            feat = feat[:, :input_dim]
         inp = torch.FloatTensor(feat).unsqueeze(0).to(device)
         with torch.no_grad():
             order_logits, pos_preds = model(inp)
         order = sort_order(order_logits).squeeze(0).cpu().numpy()
         pos_raw = pos_preds.squeeze(0).cpu().numpy()
         moves = [[int(order[k]), int(np.clip(pos_raw[k], 0, 6 + k))] for k in range(3)]
+        if sigma is not None:
+            moves = [[int(sigma[m[0]]), m[1]] for m in moves]
         return moves
 
     return predict
@@ -252,12 +265,22 @@ def main():
                     default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
     ap.add_argument("--preset1", default="v1")
     ap.add_argument("--preset2", default="v2")
+    ap.add_argument("--dim1", type=int, default=7, help="模型1输入特征维度（旧模型6，新特征7）")
+    ap.add_argument("--dim2", type=int, default=7, help="模型2输入特征维度（旧模型6，新特征7）")
+    ap.add_argument("--future-score", action="store_true",
+                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
+    ap.add_argument("--canonicalize1", action="store_true",
+                    help="模型1推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
+    ap.add_argument("--canonicalize2", action="store_true",
+                    help="模型2推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
     ap.add_argument("--rounds", type=int, default=2000)
     ap.add_argument("--decomp", type=int, default=400)
     ap.add_argument("--ga", action="store_true", help="额外加入 GA 对比")
     ap.add_argument("--plot", nargs="?", const="compare.png", default=None, help="保存对比图")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+
+    _T.use_future_score = args.future_score
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -268,14 +291,18 @@ def main():
     labels = []
 
     if os.path.exists(args.model1):
-        model_fns.append(make_predictor(args.model1, args.preset1))
-        labels.append(f"{os.path.basename(args.model1)} ({args.preset1})")
+        model_fns.append(make_predictor(args.model1, args.preset1, input_dim=args.dim1,
+                                        canonicalize=args.canonicalize1))
+        labels.append(f"{os.path.basename(args.model1)} ({args.preset1}, dim={args.dim1}"
+                      f"{', canon' if args.canonicalize1 else ''})")
     else:
         print(f"[skip] 模型不存在: {args.model1}")
 
     if os.path.exists(args.model2) and args.model2 != args.model1:
-        model_fns.append(make_predictor(args.model2, args.preset2))
-        labels.append(f"{os.path.basename(args.model2)} ({args.preset2})")
+        model_fns.append(make_predictor(args.model2, args.preset2, input_dim=args.dim2,
+                                        canonicalize=args.canonicalize2))
+        labels.append(f"{os.path.basename(args.model2)} ({args.preset2}, dim={args.dim2}"
+                      f"{', canon' if args.canonicalize2 else ''})")
     else:
         print(f"[skip] 模型不存在: {args.model2}")
 

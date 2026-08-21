@@ -1,0 +1,273 @@
+# 实验笔记（card-game-ai）
+
+> 记录 v2 系列训练改进实验的过程、数据与结论。评测协议统一为：
+> **均匀新手牌 + 递归现算真值 max_score + tie-aware 判定**（预测策略实际得分 == max_score 即算对）。
+> 置换不变性：同一手牌遍历 B 全部排列，统计仍能命中最优的比例。
+
+---
+
+## 1. 背景与动机
+
+- 任务：A=6 张牌、B=3 张牌，决定 B 的处理顺序（order）与插入位置（pos），使总分最大（组合优化，非"游戏"）。
+- 生成器（Get_trainingset.py）用递归枚举求 `max_score` + 一条随机最优解 `best_moves`，但有**标签偏见**：
+  - (2,1,0) 顺序恒为 0%，(1,0,2)/(2,0,1) 仅 ~0.4%（5M 文件）或 ~4.5%（重新生成的 10k 测试集）。
+  - pos 标签 = 504 种位置组合里随机挑的一条，平均每手有 ~48 条等分位置。
+- 目标（对应 docs/EN.md Section 15）：解决**置换不变性**（B 排列变化时模型仍应给出等价最优策略）与长尾问题。
+
+---
+
+## 2. 模型与评测脚本
+
+| 模型 | 路径 | 配置 |
+|---|---|---|
+| v1 | `trained/transformer_move_predictor_6x3.pth` | d_model=256, 3层, ff=512 |
+| v2 基线 | `trained/transformer_move_predictor_6x3_v2.pth` | d_model=512, 6层, ff=2048 |
+
+评测脚本：
+- `AI_algorithm/tool/two_model_comparing.py`：公平评测（tie-aware/归一化/MSE/失败分解/可选 GA）
+- `AI_algorithm/evaluate_permutation.py`：置换不变性（全排列 + 置换命中率）
+- `AI_algorithm/tool/eval_tta.py`：TTA vs 普通预测的置换对比
+- `AI_algorithm/failure_mode_analysis.py`：失败分解（order 错 vs pos 错）
+
+---
+
+## 3. 已修复/已确认的事实
+
+### 3.1 v1 LR bug 取证（reflog）
+- v1 时代每 batch `new_lr = scheduler_cosine.get_lr()[0]` 写回 param_group，`step()` 只在 epoch 末调用。
+- torch 2.11 的 `get_lr()` 是迭代乘法式（读当前 group['lr']），→ epoch 内逐 batch 上漂（复现：epoch6 b1=5.0001e-4 → b243=5.343e-4）。
+- 文档"Epoch 12 LR=1e-7"在该代码下不可能（epoch12 余弦≈4.9e-4），是记录错误；实际 epoch 12 来自 patience=2 早停。
+- **v1 的 0.04 分来自中等漂移 LR + 偏见数据 + 早停，不是小 LR。**
+
+### 3.2 GA 取证
+- GA 纯 numpy/CPU（GA.py 无 torch import），并行靠 `multiprocessing.Pool`。
+- `best_genome.pkl` 与文档基因组逐位一致；fitness 复现 46.14~46.88（文档 max 46.99）。
+- GA 置换不变性 ≈ tie-aware（全排列都解出或都解不出）：天生置换无关但贪心次优。
+
+### 3.3 测试集重生成
+- 重生成 10k 手（data_GA_skip.json）确认 (2,1,0)=0%，pos 目标偏位置 0（54%）。
+
+---
+
+## 4. 三模型全景对比（n=2000 / decomp=300~400）
+
+| 模型 | tie-aware | 归一化 | MSE | order 错 | pos 错 | 置换不变性 | 置换命中率 |
+|---|---|---|---|---|---|---|---|
+| **v1** | **0.9565** | 0.9894 | 12.6 | **0%** | 4.8% | 0.228 | 0.649 |
+| v2 基线 | 0.376 | 0.775 | 356 | 13-14% | 51.7% | 0.083 | 0.312 |
+| GA | 0.126 | 0.830 | 147 | 56% | 31% | 0.14 | 0.14 |
+
+**关键洞察：v1 的 0.9565 是"背生成器分布"的假泛化**
+- v1 在正常读牌顺序下命中率极高，但同一手牌换 B 排列，只有 22.8% 仍命中最优。
+- v1 记住了"生成器怎么摆顺序"，不是学会了策略；评测分布与生成器分布重合所以虚高。
+
+---
+
+## 5. v2 训练改进实验（核心）
+
+### 5.1 pos_weight=2.0（失败）
+- 5M 数据 + permute_b + pos_weight=2.0 + patience=12。
+- 中断前 best（~epoch11）：tie-aware 35.5%、order 18.3%、pos 48.7% —— **比 2M 旧版还差**。
+- loss 提前停在 ~2.42（信息地板：order 熵地板 ≈1.2 + 2×pos），patience 计数爬升。
+- **结论：pos_weight=2.0 偷了 order 头梯度（order 10.3→18.3%），没救 pos（46.7→48.7%）。假设证伪。**
+
+### 5.2 小样本快速验证协议（确立）
+- 用 30万样本 + 15 epochs + tie-aware 评测，~6-8 分钟/次，快速验证方向。
+- `AI_algorithm/tool/small_exp.py`：训练 + 评测 + 判定（阈值 tie-aware 提升 0.05）。
+- `AI_algorithm/tool/prep_tie_pos.py`：预计算 tie-aware pos 目标。
+
+### 5.3 方向 1：pos_weight=1.0（对照）
+- 30万·15ep：tie-aware 0.371、pos 错误 40%（vs 基线 50.7%）。
+- **结论：权重回 1.0 本身就能降 pos 错误，2.0 是负优化。**
+
+### 5.4 方向 2：tie-aware pos 目标（主攻，成功）
+- 对每个样本固定它自己的 order，枚举 504 种位置组合，把全部达到该 order 最高分的位置元组存为 `pos_ties`（平均 48 条）。
+- loss 从 `MSE(单条位置)` 改成 `min-MSE(全部合法位置集合)`。
+- 结果（30万·15ep）：**tie-aware 0.503、pos 错误 25.7%（减半）、order 20.3%**。对比 5M v2 基线 0.344。
+- **结论：pos 瓶颈根源是标签歧义（单条任选位置），tie-aware 集合目标解决之。**
+
+### 5.5 方向 3：tie-aware order（tieorder，失败/反噬）
+- 每步从全部最优 order 随机采样一个做标签，配自己的 pos_map。
+- 完整 15ep：tie-aware 0.394、**order 错误 34.3%（暴涨）**、pos 29.0%。
+- **结论：order 与 pos 强耦合，随机换 order 让 pos 目标每步跳转互斥集合，共享主干被噪声带崩。与 permute_b（解决输入表示）无关，是目标选择矛盾 + 训练/推理错位。**
+
+### 5.6 数据规模实验（2M）
+- 2M tiepos 全量（100ep 设置，早停）：tie-aware 0.563、order 18.8%、pos 25.5%。
+- vs 30万 tiepos 0.5285：6.6 倍数据只 +0.035。
+- loss 在 ~1.167 停滞，耐心计数爬升。
+- **结论：数据红利快速衰减，5M 大概率不值得跑。**
+
+### 5.7 TTA 测试（失败）
+- 对 B 全部排列推理，平均 order_logits/pos_preds 再解码。
+- tie2m：0.583 → **0.083**（崩）；v1：0.946 → 0.195（崩）。
+- **结论：回归值平均不保证落在合法集合内；TTA 对该架构破坏性。**
+
+---
+
+## 6. 置换不变性专项（当前焦点）
+
+### 6.1 诊断
+- 特征工程对排列"内容不变、只换行序"（实证 B=[10,2,7] 等：排列仅交换 B 行）。
+- 但 `future_score_ratio` 列（`calculate_future_score_default(A, B[i+1:])`）**内容级依赖书写顺序**：同一值 7，future_score 可为 0/46/56。
+  - 注：`future_score` 本是递归/GA 的剪枝启发式估计（EN.md §611，估"剩余 B 还能贡献多少分"），按当前 B 书写顺序的 `B[i+1:]` 累积计算。它被误用成了"区分 B 元素身份的信号"——同一张牌因在 B 中行位置不同而得到不同特征值。这能解释 nofs（去掉它）无效：模型会改走别的位置捷径；也指向 canonicalize（规范化输入顺序）能直接消灭病根。
+- 模型把"行位置/书写顺序"当信息：同一手牌 `(9,13,7)` 解码 order=[0,2,1]，`(9,7,13)` 解码 order=[1,0,2]——自相矛盾。
+- 设计依据（EN.md §414）：pos 是相对**当前** A 的插入索引，与 B 索引无关，故 B 排列变化时 pos 目标不变。因此任何 B 重排（permute_b/canonicalize）的标签 remap 只改 order 行、pos 不动。
+
+### 6.2 特征层修复实验（3 组，均无效）
+
+| 实验 | 特征改动 | tie-aware | 置换命中率 | 置换不变性 |
+|---|---|---|---|---|
+| tiepos | 原 6 维 | 0.502 | 0.487 | 0.168 |
+| nofs | 去掉 future_score | 0.505 | 0.480 | 0.150 |
+| id7 | 加值身份列（val/13）→ 7 维 | 0.474 | 0.501 | 0.170 |
+
+- **结论：置换不变性卡在 0.15~0.17，病根不在特征工程。** 特征等价时模型仍走"位置编码捷径"，需在架构/目标层解决。
+
+### 6.3 测试时投票（验证"选最优结果"可行）
+- 不平均 logits（TTA 已证崩），而是 6 种 B 排列各自出完整策略 → 用 `strategy_TrueScore`（便宜模拟，非穷举）算真实得分 → 选得分最高者。
+- `AI_algorithm/tool/eval_tta.py` 新增 `--vote` 模式。
+
+| 模型 | 方式 | tie-aware | 置换不变性 | 置换命中率 |
+|---|---|---|---|---|
+| tie2m | plain | 0.577 | 0.143 | 0.560 |
+| tie2m | vote | **0.782** | **0.773** | **0.802** |
+| v1 | vote | 0.818 | 0.810 | 0.842 |
+
+- **结论：投票是"缩水版穷举"（6 次尝试 vs 3024 次），结构性排列不变，但没有修复模型缺陷**——模型单次推理仍置换敏感（plain 不变性 0.14）。代价是推理 ×6，上限被"模型每次给策略的质量"卡住（~0.78-0.82）。只能当工程兜底，不是 Section 15 的答案。
+
+### 6.4 架构层：B 行共享位置编码（方案 A）
+- 原理：`PositionalEncoding` 给 B 三行统一用位置 num_a 处的编码，使模型无法靠绝对位置区分 B 元素。
+- `TransformerMovePredictor(b_shared_pos=True)`，训练/评测脚本均有 `--shared-pos` 开关。
+
+| 模型 (30万) | tie-aware | 置换不变性 | 置换命中率 | 输出一致率 |
+|---|---|---|---|---|
+| tiepos（原架构） | 0.502 | 0.168 | 0.487 | 0.340 |
+| **shpos（共享位置编码）** | 0.535 | 0.210 | 0.579 | 0.229 |
+
+- **结论：共享位置编码仅微弱改善（不变性 0.168→0.210），且输出一致率反而降（0.229），未真正学到排列不变**。需更强的架构方案（B 行集合池化，结构上强制排列不变）。
+
+### 6.5 注意：future_score 特征开关
+- `use_future_score` 是全局开关，影响特征第 2 列。旧模型（v1/tie2m）训练时用含 future_score 的特征，评测必须 `--future-score`，否则特征错位（v1 plain 会从 0.965 掉到 0.575）。
+
+### 6.6 架构层：B 行集合池化（方案 B，`b_set_pool=True`）
+- 目标：结构上强制排列不变——B 元素不进"绝对位置区分"路径，输出用排列等变 head。
+- 排错过程中**澄清了 order_logits 语义**：`(B,3,3)` 中 **dim1=B 元素、dim2=步**（CrossEntropyLoss 通道维=元素选择），逆映射 order 用行、pos 用行。
+- **坑 1**：`b_final.reshape(batch,-1)` 展平喂单层 `order_head` **破坏排列等变**（展平段序=B 输入序）。必须**逐行共享权重**（不能展平）。
+- **坑 2**：head 用单线性层 `step_attn([q,attr])` 时 score 三列几乎相同（步 q 主导、元素区分被淹没），改用**点积注意力** `bmm(step_q_proj, attr_proj)/sqrt(d)`。
+- 演进 4 版（均 30万·15ep、permute_b=True、tiepos 数据）：
+
+| 版本 | B 位置 | head | tie-aware | 完全一致 | 一致率 |
+|---|---|---|---|---|---|
+| setpool-v1 | 共享位置(全池化1token) | 展平+线性 | 0.246 | 0.735 | 0.785 |
+| setpool-v2 | 共享位置(3token) | 点积等变 | 0.246 | 0.745 | 0.825 |
+| setpool-v3 | **值排序位置** | 点积等变 | 0.264 | 0.685 | 0.735 |
+| setpool-v4 | 值排序位置+中心化 | 点积等变+attr-mean | 0.280 | 0.775 | 0.796 |
+
+- 值排序位置：`argsort(argsort(val/13))`，由内容决定 → 排列不变，且 B 元素可区分；B 内部无重复值故安全。
+- **核心 trade-off（强规律）**：位置独立↑→质量↑（0.246→0.503）、排列一致性↓（0.79→0.34）；位置共享↑→反之。位于"B 元素如何进 transformer"同一根架构。
+
+| 架构 (30万) | tie-aware | 置换不变性 | 置换命中率 | 输出一致率 |
+|---|---|---|---|---|
+| tiepos（原架构，独立位置） | 0.503 | 0.168 | 0.487 | 0.340 |
+| **setpool-v4** | 0.280 | 0.273 | 0.300 | 0.796 |
+| setpool-v3 | 0.264 | 0.240 | 0.292 | 0.735 |
+
+- **结论：方案 B 实现了"输出一致率 0.78"（结构性排列不变），但质量掉到 0.28**。loss 卡在 ~1.68 是表达力天花板，head 细节（中心化）只 +0.016。set-pool 不是 Section 15 的完整答案。
+
+### 6.7 方向 C：输入规范化 canonicalize（当前主攻）
+- **原理**：训练+推理都把 B 按 `argsort` 确定性升序后再喂特征工程，输出 order 用 `sigma=argsort(B)` unsort 回调用方 B 空间。任意 B 排列→同一升序输入→同一输出，**结构性置换不变**（与 setpool 同级硬保证），但保留原架构全部表达力（无 1.68 loss 天花板）。`future_score` 随之在升序顺序上算 → §6.1 病根（特征内容级依赖书写顺序）直接消失。推理零成本（排 3 个数）。
+- **unsort 数学**：pos 相对当前 A、不随 B 排列变化（EN.md §414），故只 remap order 行：`moves[k] = [sigma[order[k]], pos[k]]`。
+- **测试脚本验证（套在 tie2m 上，未训练，仅验证 wrapper 正确性）**：
+  - logits 层：升序输入下跨 6 种 B 排列，`(order_logits, pos_preds)` 完全一致 0/39 手 → **结构性保证在 logits 层硬成立**。
+  - moves 层一致率：tie2m 原始 0.29 → 套 canonicalize 0.87（n=60）。未到 1.0 的两个原因：(a) B 允许重复值（EN.md §84），stable argsort 对同值元素的相对序随输入排列变化 → 重复 B 手牌 full=0；(b) tie2m 在升序输入下 logits 近并列（0.41/0.48/0.60），`sort_order` 贪心解码出非法 order（如 [2,0,2]）触发 `randperm` 随机回退 → 解码层噪声。
+- **关键坑（解码器随机性）**：`sort_order` 对非法 order 用 `torch.randperm` 随机替换，使**同一输入两次调用给不同 moves**。这不影响 tie-aware 质量评测（测"策略好不好"），但会向置换一致率注入纯噪声。canonicalize 训练的新模型若 logits 分得开，非法 order 消失，该噪声自消——故 moves 层一致率对新模型是公平指标，无需改解码器。
+- **与 consist 的关系**：consist 是"逼模型内部克服位置捷径"（软约束，可能沿 §6.6 trade-off 曲线下滑）；canonicalize 是"让捷径不存在"（硬消除病根，不碰 trade-off）。两者互斥（确定性 vs 随机排列）。
+
+### 6.8 方向 C 结果：canonicalize 30万·15ep（exp_canon01）✅ 达标
+- 配置：data_tie_300k（pos_ties）+ canonicalize_b=True + permute_b=False + 7 维特征（use_future_score=False）+ pos_weight=1.0。loss 收敛至 1.101（tiepos 基线 1.167，无 setpool 的 1.68 天花板 → 表达力保住）。
+
+| 指标 | tiepos 基线 | tie2m | **canon01** | 达标线 |
+|---|---|---|---|---|
+| tie-aware | 0.475 | 0.563 | **0.556** | ≥0.45 ✓ |
+| 置换不变性(全排列达最优) | 0.168 | 0.143 | **0.455** | — |
+| 置换命中率 | 0.487 | — | 0.566 | — |
+| 输出一致率(一致对/总对) | 0.340 | 0.29 | **0.925** | ≥0.7 ✓ |
+
+- **判定：达标**——tie-aware 0.556（≥0.45）且 输出一致率 0.925（≥0.7）**同时成立**。这是所有方向中第一个同时达标的：setpool 一致率 0.78 但质量崩到 0.28；tiepos 质量 0.50 但一致率 0.34。canonicalize 消除病根（§6.1 future_score 书写顺序依赖）而非牺牲表达力，绕开了 §6.6 trade-off 曲线。
+- 对照（开关有效性）：canon01 不开 canonicalize 一致率 0.167，开 0.925。
+- 注：置换不变性 0.455 < 一致率 0.925，差距来自"输出一致但非最优"——模型对所有排列给同一策略（一致），但该策略未必达 max_score（质量上限被 30万数据/15ep 卡住，非排列问题）。上 2M 全量应同时拉升两者（参考 tiepos 30万 0.503 → 2M 0.563 的 +0.06 数据红利）。
+- **下一步：上 2M 全量（data_tiefull 或 tiepos 同源 2M 数据 + canonicalize_b），预期 tie-aware ~0.60、一致率维持 ~0.9。**
+
+### 6.9 方向 C 终局：canonicalize 2M·100ep（exp_canon2m）✅ 历史最佳
+- 配置：data_tie_2m（200万 pos_ties）+ canonicalize_b=True + 7 维 + pos_weight=1.0。warmup5 + patience12 早停，epoch23 触发早停（最佳 epoch11，loss 1.1140；tie2m 同规模 loss 1.167）。
+
+| 指标 | tiepos基线 | tie2m | canon01(30万) | **canon2m(2M)** | 达标线 |
+|---|---|---|---|---|---|
+| tie-aware | 0.472 | 0.563 | 0.556 | **0.588** | ≥0.45 ✓ |
+| 置换不变性(全排列达最优) | 0.168 | 0.143 | 0.455 | **0.543** | — |
+| 置换命中率 | 0.487 | — | 0.566 | 0.603 | — |
+| 输出一致率(一致对/总对) | 0.340 | 0.29 | 0.925 | **0.880** | ≥0.7 ✓ |
+| order 错误 | 27.0% | 18.8% | 23.7% | **11.5%** | — |
+| pos 错误 | 25.5% | 25.5% | 25.3% | 33.5% | — |
+
+- **判定：达标且历史最佳。** tie-aware 0.588 超越 tie2m(0.563)成新最佳真实模型；置换不变性 0.543、一致率 0.880 双双远超所有历史方向。order 错误从 27% 暴降到 11.5%（canonicalize 消除排列歧义后 order 头学得更准）。
+- 数据红利（30万→2M，6.6×）：tie-aware +0.032、置换不变性 +0.088——红利主要体现在置换不变性（更多排列→更稳升序策略），质量红利小（印证 §5.6 数据收益衰减快）。
+- pos 错误 33.5% 升高是相对占比变化（order 学准后"order对pos错"分母放大），pos 均差 19.0 与 tiepos 20.0 相当，非退化；pos 头仍余提升空间。
+- **一致率 0.880 略低于 canon01 的 0.925**：2M 模型 logits 分得更开、更多样本学到"不同排列给不同但都合法的策略"（非结构性破坏，结构性保证仍在 logits 层成立），属正常波动。
+- **结论：canonicalize 是 Section 15 置换不变性问题的答案。** 消除 §6.1 病根（future_score 书写顺序依赖）而非牺牲表达力，绕开 §6.6 trade-off，2M 规模下同时拿下质量与排列一致性。推理零成本（排 3 个数），严格优于 vote 兜底（6×成本、~0.78）。
+
+### 6.10 EN.md §8 指标复刻（公平协议）+ 指标体系本身的缺陷
+- 用 EN.md §8 三张表指标（性能/偏差/t检验/Cohen's d）在公平协议下对比 GA / v1 / canon2m / 暴力递归真值（`AI_algorithm/tool/compare_en_metrics.py`，n=2000）：
+
+| 指标 | GA | v1 | canon2m | 真值 |
+|---|---|---|---|---|
+| 平均得分 | 49.0 | 58.6 | 49.9 | 59.1 |
+| MSE | 153 | **9.3** | 263 | — |
+| 平均偏差 | 10.1 | **0.55** | 9.25 | — |
+| Cohen's d | 1.42(大) | **0.18(极小)** | 0.70(中) | — |
+| 全排列达最优占比 | 0.163 | 0.210 | **0.553** | — |
+
+- **核心发现：EN.md §8 指标体系会误导。** 单看 Table1-3，v1 是赢家（MSE 9.3、偏差 0.55、Cohen's d 极小，与 EN.md 原文结论一致）；canon2m 反而显得差（MSE 263）。但 v1 的 0.55 偏差是假象——它对"生成器习惯的 B 排列"给高分策略，换排列只有 21% 命中最优（§4 假泛化）。
+- **EN.md §8 只测"单次得分好不好"，看不到排列敏感性。** 必须补 Table4（置换不变性）才有意义：canon2m 全排列达最优 0.553，是 v1(0.210) 的 2.6 倍。canon2m 的价值在 Table4，不在 Table1-3。
+- GA 天生排列无关但贪心次优（全排列达最优 16%、单次得分也低）。
+- **坑（已修）：** `compare_en_metrics.py` 三个 transformer 同进程时，`_T.use_future_score`/`canonicalize_inference` 全局开关会互相污染——v1 的 future_score 会被 canon2m 的 False 覆盖，导致 v1 特征错位、性能假崩（MSE 从 9.3 飙到 211）。修法：每个 predictor 的 predict 函数在调用前强制设回自己的配置（§6.5 坑的复现与修复）。
+
+---
+
+## 7. 结论与待办
+
+### 已验证结论
+1. tie2m（2M tiepos）是当前最佳"真实"模型：tie-aware 0.563、pos 错误 25.5%（历史最低）。
+2. pos 标签歧义已解决（tie-aware 集合目标）；order tie-aware 方向已证伪。
+3. 数据规模收益衰减快，5M 不值得跑。
+4. **置换不变性是真难题**：v1（0.228）> tie2m（0.143~0.170）> shpos（0.210），全部不达标。
+5. **特征层三次修复无效**（nofs/id7）；**TTA 平均 logits 崩盘**（0.007）；**投票可到 0.77~0.81 但只是工程兜底**；**共享位置编码仅微弱改善（0.21）**。
+6. **方案 B（set-pool）结构性排列不变（一致率 0.78~0.82）但质量 0.28**；位置独立↔质量、共享↔排列不变是强 trade-off。
+7. **方向 C（canonicalize）是 Section 15 置换不变性问题的答案**：2M·100ep（exp_canon2m）历史最佳——tie-aware 0.588（超 tie2m 0.563）、置换不变性 0.543、输出一致率 0.880，两项判定标准同时达标。消除 §6.1 病根（future_score 书写顺序依赖）而非牺牲表达力，绕开 §6.6 trade-off。推理零成本（排 3 个数），严格优于 vote 兜底（6×成本、~0.78）。详见 §6.8/§6.9。
+
+### 未解决的置换不变性候选方向（剩余优先级）
+1. **输入规范化 canonicalize（当前主攻）**：训练+推理都把 B 确定性升序（argsort），输出 unsort 回原索引。任意 B 排列→同一升序输入→同一输出，结构性置换不变；保留原架构全部表达力（无 setpool 的 1.68 loss 天花板）；推理零成本（排 3 个数），严格优于 vote 兜底。**测试验证（套在 tie2m 上，未训练）**：logits 层结构性 1.0（升序输入跨排列输出 0/39 不一致），moves 层一致率 0.29→0.87（受 tie2m logits 并列 + 重复 B 拖累，详见 §6.7）。待从头训练验证。
+2. **显式置换一致性正则（已实现，待跑）**：`train_model` 已加 `consist_lambda`/`consist_ramp_epochs`，batch 内两排列逆映射后对称 KL + pos smooth-L1。代码就绪，首次运行（exp_consist01）中断于 epoch2 无结论。与 canonicalize 互斥。
+3. set-pool 2M 数据对照：用 tie2m 同等规模训练 set-pool，验证质量是否追得上（说明是数据还是表达力）。
+4. （兜底）测试时投票已可用，接受 6 倍成本换 ~0.78。
+
+### 待办（下一步要做的事）
+- [x] 实现**置换一致性正则**：`train_model` 已加 consist_lambda/consist_ramp_epochs（逆映射+对称KL+pos smooth-L1），small_exp --consist 接好。
+- [x] 修 harness bug1：small_exp 评测后追加置换不变性+一致率（复用 perm_consistency.measure_consistency）。
+- [x] 修 harness bug2：train_model header 补 consist_lambda/consist_ramp/canonicalize_b/b_shared_pos/b_set_pool。
+- [x] 实现 canonicalize（训练侧 prepare_data + 推理侧 predict + 评测脚本 --canonicalize）。
+- [ ] 跑 canonicalize 30万·15ep（exp_canon01），判定 tie-aware≥0.45 且 一致率≥0.7 是否同时达标。
+- [ ] 若达标 → 上 2M 全量；若无效 → 跑 consist λ 扫描 或 set-pool 2M 对照。
+- [ ] 更新 `two_model_comparing.py`/`evaluate_permutation.py`/`failure_mode_analysis.py`：已硬编码 input_dim=7，需支持 --dim 6 评测旧模型。
+
+### 脚本清单
+- `AI_algorithm/tool/small_exp.py`：小样本方向验证（--tie-pos / --tie-order / --shared-pos / --set-pool / --consist / --canonicalize / --tag；训完自动出 tie-aware+失败分解+置换不变性+一致率+达标判定）
+- `AI_algorithm/tool/prep_tie_pos.py`：预计算 pos_ties（--full 生成 best_orders+pos_map）
+- `AI_algorithm/tool/two_model_comparing.py`：公平评测（make_predictor 支持 canonicalize 参数）
+- `AI_algorithm/evaluate_permutation.py`：置换不变性（--canonicalize）
+- `AI_algorithm/tool/eval_tta.py`：plain / TTA / vote 三方式对比（--dim / --future-score / --shared-pos / --set-pool）
+- `AI_algorithm/tool/perm_consistency.py`：秒级置换一致性（纯前向、无真值，--dim / --future-score / --set-pool / --canonicalize；导出 measure_consistency 供 small_exp 复用）
+- `AI_algorithm/Trans.py`：`build_enhanced_features`（7 维含值身份，use_future_score 开关），`TransformerMovePredictor(b_shared_pos / b_set_pool / 值排序位置)`，`train_model`（pos_weight、tie-aware min-MSE、log_file、consist_lambda、canonicalize_b），`canonical_sigma`/`canonicalize_inference` 推理开关
+
+### 训练日志
+- 训练进度/损失写入 `logs/<tag>.log`（small_exp）或 `training.log`（run_train_transformer，gitignored）。
