@@ -121,8 +121,8 @@ def init_deck_tool():
     return [i for i in range(1, 14) for _ in range(4)]
 
 
-def deal_cards_tool():
-    """均匀发牌：A 6 张 distinct，B 3 张从剩余牌堆随机抽（可重复、可与 A 无交集）。
+def deal_cards_tool(num_a=6, num_b=3):
+    """均匀发牌：A num_a 张 distinct，B num_b 张从剩余牌堆随机抽（可重复、可与 A 无交集）。
 
     历史上本函数曾强制 B[0] ∈ A 以"保证有得分机会"，但那会系统性低估
     B 内部重复但与 A 无交集的高价值样本（两张同值牌可消掉整个 A，见
@@ -134,13 +134,13 @@ def deal_cards_tool():
     random.shuffle(deck)
     a_unique = set()
     A = []
-    while len(A) < 6:
+    while len(A) < num_a:
         card = deck.pop()
         if card not in a_unique:
             a_unique.add(card)
             A.append(card)
-    # B 三张都从剩余牌堆随机抽（不强制与 A 相交）
-    B = [deck.pop() for _ in range(3)]
+    # B 都从剩余牌堆随机抽（不强制与 A 相交）
+    B = [deck.pop() for _ in range(num_b)]
     return A, B
 
 def complete_best_moves(best_moves):

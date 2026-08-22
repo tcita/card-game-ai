@@ -7,7 +7,7 @@
 > **当前最佳模型：canon2m**（2M canonicalize，§6.9）——tie-aware 0.588、置换不变性 0.543、一致率 0.880。
 > Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13）进一步把 tie-aware 推到 0.728（30万）。
 > **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，待 poscls2m（6维）重训后恢复。
-> **进行中：** poscls2m 训练（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 已向量化 9.5×，~7min/epoch）；EN.md 文档重构已完成（§8.1）。
+> **进行中：** poscls2m 训练（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 已向量化 9.5×，~7min/epoch）；EN.md 文档重构已完成（§8.1）；mean-field Θ(n^{3/2}) 复杂度已实测证伪并替换为指数分析（§8.2）。
 
 ---
 
@@ -401,3 +401,37 @@ GA 段落删除之外，本轮进一步把 Part II 收敛为"单 transformer 叙
 
 ### 指标体系教训（§6.10 延伸，保留）
 EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何模型对比必须补 Table4，否则结论会错。**
+
+### §8.2 mean-field 复杂度证伪 + 正确分析（2026-08-22）
+
+**发现：EN.md 原先声称带 memo 的递归搜索成本是 Θ(n^{3/2})（mean-field 外推）。实测推翻之。**
+
+实测（`AI_algorithm/tool/measure_dp_states.py`，固定 |A|=6，变 |B|，各 20 手随机手牌，量 `recursive_StrategyAndScore` 的 `len(cache)` = distinct 状态数）：
+
+| \|B\| | 状态数 | 耗时 | 相邻比 |
+|---|---|---|---|
+| 1 | 7 | 0.01ms | — |
+| 2 | 42 | 0.12ms | 6.0× |
+| 3 | 249 | 1.04ms | 5.9× |
+| 4 | 1,759 | 10.8ms | 7.1× |
+| 5 | 12,600 | 93ms | 7.2× |
+| 6 | 46,646 | 524ms | 3.7× |
+
+状态数随 |B| **指数增长 ~7^|B|**，非多项式。|B|=3 便宜（~249 状态/1ms）只因指数底数小还没炸；|B|=6 已 ~47k 状态/0.5s。
+
+**mean-field 错因**：它用 A 的*长度* M≈√n 估单步分支 × n 步 → n^{3/2}。但带 memo 的总状态数由*可达 A 列表数*决定，不是 A 长度——长度管单步分支，**内容多样性**（多少 distinct A 可达）管总状态数，那是被漏掉的指数因子。
+
+**正确分析**（已写入 EN.md §Search Cost）：cache key `(tuple(A), sorted(B_remaining))` 两维都指数——
+- B_remaining 维：B 的子多重集，≤ 2^|B|
+- A 维：A 始终 distinct（匹配成对移除同值、无匹配插入不在 A 中的值，已验证 `simulate_insertion_tool`），元素取自 V=A₀∪B（≤6+|B| 值），可达 A 列表数是 |V| 的组合 → 指数
+- 乘积 → 总状态指数；~7^|B| 是经验底数，精确值依赖值域重叠，不强行闭式
+
+**文档改动**：
+- 删 mean-field 三节（Expected Length E[d]=(m+5)/3、Expected Matching Probability、State Evolution Model 的 M 递推式）——定量产物唯一用途是喂已证伪的 T，定性洞察（负反馈稳定）压成一段 `## Match Dynamics: Negative Feedback`。
+- `## Steady-State Length and the Failure of the Polynomial Bound` 重写为 `## Search Cost: Exponential in |B|`——状态分解（为什么指数）+ 实测表 + 结论。不再介绍 n^{3/2} 再证伪，直接给正确分析。
+- 全文档 7 处引用同步：~237→~249、~7.4^|B|→~7^|B|、§Steady-State→§Search Cost、删所有"mean-field Θ(n^{3/2}) refuted"回指。
+- Project Highlights / §NP-complete 衔接 / Q&A：动机从"polynomial affordable"改为"exponential, cheap only because |B| small"——surrogate 动机更扎实（指数才是真理由，非多项式恰好便宜）。
+- Q&A 精简：Q1 诚实直答（本规模穷举便宜，AI 非性能必需，这是 surrogate 可行性研究）；Q3 删 hybrid/greedy 死方向（已移除的 GA 集成 + 客户端贪心兜底），保留 RL 远期展望。
+- `deal_cards_tool` 参数化（num_a/num_b 默认 6/3，向后兼容），measure 脚本直接调用它复现。
+
+**教训**：mean-field 的 M≈√n 定性可能对（A 有稳态长度），但把"单步访问成本"累加成"总状态数"是范畴错误——分支结构 ≠ 路径长度。理论声称必须实测验证，尤其当它驱动整个项目动机时。

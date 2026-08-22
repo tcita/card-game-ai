@@ -5,11 +5,11 @@
 
 ## Overview
 
-From an engineering perspective, I designed and implemented a turn-based *P v E* card game using the Unity engine. The game features simple rules yet requires both luck and strategic decision-making. The computer opponent’s strategy is powered by a locally deployed server running a trained ensemble AI model.
+From an engineering perspective, I designed and implemented a turn-based *P v E* card game using the Unity engine. The game features simple rules yet requires both luck and strategic decision-making. The computer opponent’s strategy is powered by a locally deployed server running a trained Transformer model.
 
-Theoretically, I abstracted the game mechanics into a subsequence selection and score maximization problem governed by specific rules. Through in-depth analysis, I discovered that the actual decision space grows combinatorically with the number of moves, leading to an explosive increase in complexity. This combinatorial explosion—quantified through a Monte Carlo estimate of decision-path counts and a static combinatorial upper bound—is the central finding of this work: it means exact solutions become computationally infeasible even for moderately sized instances. As a byproduct of this complexity analysis, I also proved that the exact-score decision variant of the problem (whether a strategy can achieve a total score exactly equal to a given value K) is NP-complete, by reducing the Subset Sum problem to it; the complexity class of the optimization problem itself remains an open question.
+Theoretically, I abstracted the game mechanics into a subsequence selection and score maximization problem governed by specific rules. Through in-depth analysis, I found that the decision space grows combinatorically with the number of moves. At the chosen scale (|A|=6, |B|=3), memoized exhaustive search is in fact cheap (~1 ms, ~249 distinct states after collapsing ~1360 decision paths) — but only because |B| is small; the state count is **exponential in |B|** (~7^|B|, see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. Rather, the work is a small, self-contained **feasibility study of surrogate modeling**: using a special case where ground truth is cheap and exact to ask whether a learned model can replace the search, and to develop the surrounding workflow (truth generation, tie-aware training, fair-protocol evaluation). As a byproduct of the complexity analysis, I proved that the exact-score decision variant of the problem (whether a strategy can achieve a total score exactly equal to a given value K) is NP-complete, by reducing the Subset Sum problem to it; the complexity class of the optimization problem itself remains an open question.
 
-To address this challenge, I explored a general-purpose solution approach based on a lightweight surrogate model built on a Transformer architecture. The core idea is to leverage an exact exhaustive-search algorithm to generate high-quality training samples within a computationally tractable problem scale, then train a computationally inexpensive AI model to mimic the optimal decision-making behavior observed in those samples.
+The combinatorial explosion lives in the decision paths, which memoization collapses via overlapping subproblems — but that collapse relies on cache hits that degrade as A's content diversifies with larger |B|. The cost is exponential in |B|, so the crossover where exact search becomes painful is reached within a few extra cards; the surrogate is meant to probe that regime.
 
 This document is not a formal academic paper, nor does it claim to present rigorously validated academic contributions. Rather, it functions as a  personal portfolio piece within a carefully designed sandbox environment.
 
@@ -25,7 +25,7 @@ This document is not a formal academic paper, nor does it claim to present rigor
 
 - **Design, Implementation, and Analysis of a Surrogate Model, including Discussions on Generalization and Robustness**
 
-- **Batch Processing and Multithreading Optimizations for the Ensemble Model**
+- **Batch Processing Optimizations for Transformer Inference**
 
 - **Custom Development and Extension of a Relatively Complex Game Framework**
 
@@ -212,188 +212,45 @@ After inserting an element at an arbitrary position, let **p** denote the probab
 
 ---
 
-## Expected Length of the Removed Subsequence Upon a Match
+## Match Dynamics: Negative Feedback
 
-We now analyze the expected length of the subsequence removed when a match occurs.
+Two qualitative facts about a single insertion govern how the system evolves:
 
-Consider the following simplified scenario:  
-We have a sequence **A** of **m** distinct integers. A value $x \in A$ already exists in **A**. Now we insert another copy of **x** into a uniformly random position among the $m+1$ possible insertion slots, forming a new sequence **A′**. This creates a contiguous subsequence $[x \ldots x]$, which is then removed. What is the expected length of this removed subsequence?
+- **When a match occurs**, a contiguous subsequence around the matched value is removed, so **A shrinks** — and the removed span includes the matched value itself, so the number of elements in A that share a value with the remaining B tends to drop. Both effects lower the chance that the *next* insertion finds a match.
+- **When no match occurs**, the inserted element stays in A (which grows by one) and may itself become a future match target, so the chance that a later insertion matches **rises**.
 
-This can be further reduced to a purely combinatorial problem:
+This is a **negative feedback loop**: a successful match makes the next match less likely; a failed one makes it more likely. Consequently A neither grows without bound nor collapses to zero — it fluctuates around a modest equilibrium length, which is what keeps the recursive search small at |B|=3. (The *total* search cost, however, is governed by state diversity, not A's length — see §Search Cost.)
 
-> From the integers $1, 2, \ldots, m+1$, select two distinct numbers uniformly at random. What is the expected number of integers between them, inclusive?
+## Search Cost: Exponential in |B|
 
-Let the two selected positions be **i** and **j** with $i < j$. The distance (inclusive length) is $d = j - i + 1$, where $2 \leq d \leq m+1$.
+The negative feedback above keeps **A** at a modest equilibrium length, which is why the recursive search at $|B|=3$ is cheap. But the *total* search cost is governed by the number of distinct cached states, and that state count is exponential in $|B|$.
 
-The expected value is:
+### Why the state count is exponential
 
-$$
-\mathbb{E}[d] = \frac{\displaystyle \sum_{d=2}^{m+1} d \cdot (m - d + 2)}{\binom{m+1}{2}}
-= \frac{(m+2)\sum_{d=2}^{m+1} d - \sum_{d=2}^{m+1} d^2}{\binom{m+1}{2}}
-$$
+The cache key is `(tuple(A), tuple(sorted(B_remaining)))` — a state is determined by two things, and both contribute a dimension that grows with $|B|$:
 
+- **B_remaining (the multiset of unplayed B cards).** Each step consumes one B card, so `B_remaining` ranges over the sub-multisets of B. If B has $d$ distinct values with multiplicities $c_i$, the number of sub-multisets is $\prod_i (c_i + 1) \le 2^{|B|}$ — exponential in $|B|$ (base $\le 2$).
 
-Applying the formulas for the sum of an arithmetic series and the sum of squares, and simplifying, we obtain:
+- **A (the current list).** A is always a **distinct** sequence: a match removes a matched pair (both copies of the value) along with the span between them, so it cannot leave duplicates; a non-match inserts a value not already in A. Its elements are drawn from $V = A_0 \cup B$'s distinct values, with $|V| \le 6 + d \le 6 + |B|$. At each step the choice of (which B value, which insertion position) rewrites A into a *different* distinct sequence — same length or not — and each distinct A is a separate cache key. The number of reachable A-lists is therefore combinatorial in $|V|$, hence in $|B|$.
 
-$$
-\mathbb{E}[d] = \frac{m + 5}{3}
-$$
-Therefore, **the expected length of the removed subsequence upon a successful match is $\frac{|A| + 5}{3}$**.
+The total state count is the product of these two factors, both exponential in $|B|$, so the whole is exponential. The measurement below ($\approx 7^{|B|}$) is the empirical characterization of that product; the exact base depends on value-overlap and match density and is not worth fitting to a closed form.
 
-Consequently, if the current length of **A** is **|A|**, then after a match, the expected new length **|A'|** is:
+Empirical measurement (`measure_dp_states.py`, |A|=6 fixed, |B| varied, 20 fresh random hands each, memoized `recursive_StrategyAndScore`, cache size = distinct states visited):
 
-$$
-\mathbb{E}[|A'|] = |A| + 1 - \frac{|A| + 5}{3} = \frac{2|A| - 2}{3}
-$$
+| `|B|` | `n = |A|+|B|` | avg states | avg time | ratio to prev |
+|:---:|:---:|---:|---:|:---:|
+| 1 | 7 | 7 | 0.01 ms | — |
+| 2 | 8 | 42 | 0.12 ms | 6.0× |
+| 3 | 9 | 249 | 1.04 ms | 5.9× |
+| 4 | 10 | 1,759 | 10.8 ms | 7.1× |
+| 5 | 11 | 12,600 | 93 ms | 7.2× |
+| 6 | 12 | 46,646 | 524 ms | 3.7× |
 
----
+The state count grows **exponentially in |B|** (roughly $7^{|B|}$; the last ratio dips from sample variance at large |B|, but the trend is clear). At $|B|=3$ this is still small (~249 states, ~1 ms) only because the base has not yet compounded; by $|B|=6$ it is ~47k states and ~0.5 s, and each further card multiplies the cost several-fold.
 
-## Expected Matching Probability Over Time
+So: **exact search is cheap at the chosen scale because |B| is small, not because the complexity is favorable.** The cost is exponential in |B|, and that is the real motivation for a surrogate — the crossover to painful is reached within a few extra cards.
 
-Now consider the matching probability dynamics.
-
-We have a sequence **A** of length **m** with all distinct elements. We insert an element **b** (from **B**, which may contain duplicates) into a random position in **A**. With probability **p**, a match occurs; otherwise (with probability $1-p$), nothing is removed.
-
-Let:
-- $E[K]$: expected number of elements in **A** that can match any element in the remaining **B**.
-- $E[K']$: expected number of such matchable elements in **A** after a successful match.
-
-Due to the linearity of expectation and the earlier result on sequence length reduction, after a match:
-
-$$
-E[K'] \approx \frac{2E[K] - 2}{3}
-$$
-Meanwhile, the size of **B** decreases by 1.
-
-The matching probability at any step is approximately:
-
-$p = \frac{\text{number of matchable elements in } A}{\text{size of remaining } B}$
-
-Thus, after a successful match:
-- Numerator (matchable count) shrinks roughly by a factor of $2/3$,
-- Denominator (size of **B**) decreases by 1.
-
-Assuming large values ($x = E[K] \gg 1$, $y = |B| \gg 1$), we observe:
-
-$$
-\frac{x}{y} > \frac{(2x - 2)/3}{y - 1} \approx \frac{2x}{3(y - 1)} \approx \frac{2}{3} \cdot \frac{x}{y}
-$$
-Hence, **the matching probability p decreases after a successful match**.
-
-Conversely, if no match occurs:
-- **A** grows by 1 (since the new element is added without removal),
-- The new element may itself become a future match target, so the number of matchable elements **increases or stays the same**,
-- **B** still shrinks by 1.
-
-Therefore, **p increases significantly after a failed match**.
-
-This leads to a key insight:
-
-> The system exhibits a **negative feedback loop**:  
-> - If a match occurs → **p** decreases;  
-> - If no match occurs → **p** increases.  
-
-This behavior aligns with intuition and stabilizes the system.
-
----
-
-## State Evolution Model
-
-Define **M_t** as the length of **A** at the beginning of step **t**. The system evolves as:
-
-- With probability **p_t** (match succeeds):
-$$
-  M_{t+1} = \frac{2M_t - 2}{3}
-$$
-- With probability $1 - p_t$ (no match):
-$$
-  M_{t+1} = M_t + 1
-$$
-
-Here, **p_t** depends on the overlap between the current **A** and the remaining **B**.
-
-> Due to the negative feedback described above, the system self-regulates:  
-> - Elimination reduces **M** → lowers future **p_t**;  
-> - No elimination increases **M** → raises future **p_t**.  
-
-Thus, **M_t** neither explodes nor collapses to zero, but fluctuates around a **dynamic equilibrium**.
-
----
-
-## Steady-State Analysis
-
-Assume the system reaches a steady state where the expected length remains constant: $\mathbb{E}[M_t] \approx M$ for all **t**. Approximate $p_t \approx p$ as a constant depending only on **M** and the current size of **B** (denoted **y**).
-
-Then:
-
-$$
-M = p \cdot \frac{2M - 2}{3} + (1 - p)(M + 1)
-$$
-
-Solving for **M**:
-
-$$
-M = \frac{3}{p} - 5
-$$
-
----
-
-## Estimating the Equilibrium Length
-
-To estimate **p** and locate the balance point, we adopt a **mean-field approximation**:
-
-- Although **B** is a fixed input sequence, **A** evolves dynamically.
-- Both share the same alphabet (values 1 to **K**).
-- In expectation, the number of matchable elements between **A** and the remaining **B** is proportional to **M**.
-
-We make two key assumptions:
-
-1. **Mean-field approximation**: In the large-system limit, the instantaneous matching probability can be approximated by its expected value, and this probability is proportional to the current length **M** of sequence A.
-2. **Quasi-static approximation**: Since $y = |B|$ changes slowly (decreases by 1 per step), the system quickly equilibrates at each fixed **y**.
-
-Thus:
-
-$$
-p_t \approx c \cdot \frac{M_t}{y} \quad \text{(for some constant } c\text{)}
-$$
-
-In equilibrium, $M \approx 3/p - 5 \approx 3/p$ (ignoring the constant for scaling analysis). Substituting $p \approx c \cdot M / y$:
-
-$$
-M \approx \frac{3}{p} \approx \frac{3y}{c \cdot M} \quad \Rightarrow \quad M^2 \approx \frac{3y}{c}
-$$
-
-Therefore, for most of the process (when $y = \Theta(n)$):
-
-$$
-M_t = \Theta(\sqrt{n})
-$$
-
-This implies that the typical length of the dynamic sequence **A** scales with the square root of the initial size of **B**.
-
-
-
-Since $M_t = \Theta(\sqrt{n})$ holds in typical cases, the total time complexity is:
-$$
-T = \sum_{t=1}^{n} O(M_t) \approx \sum_{t=1}^{n} O(\sqrt{n}) = O(n \cdot \sqrt{n}) = O(n^{3/2}).
-$$
-
-More precisely, if we treat $M_t \approx \sqrt{n - t}$ as a continuous function, then:
-$$
-T \approx \int_0^n \sqrt{t} \, dt = \frac{2}{3} n^{3/2} = \Theta(n^{3/2}).
-$$
-
-This model is primarily intended for analyzing the macroscopic statistical behavior of the system when $M \gg 1$. We assume that the probability of the system being completely emptied [i.e., $M = 0$ or $M = 1$] during execution is negligible. The validity of this assumption stems from the fact that the equilibrium point established by the negative feedback mechanism, $M_{\text{eq}} \approx \sqrt{3y/c}$, decreases slowly as **y** diminishes, yet remains far from zero as long as **y** is still relatively large. Consequently, the system spends the vast majority of its time in states where **M** is sufficiently large. 
-
-Our analysis characterizes the system's behavior in this steady-state regime and does not precisely capture the dynamics near absorbing or reflecting boundaries at very small values of **M**—for example, if all elements of **A** are completely eliminated after being matched by a subset of **B**, then subsequent insertions of **B** would cause elements from **B** to match among themselves.
-
-**Applicability of the mean-field analysis.** The derivations above should be read with two distinctions in mind:
-1. The removed-subsequence length $\mathbb{E}[d] = (m+5)/3$ and the post-match length $\mathbb{E}[|A'|] = (2|A|-2)/3$ are **conditional expectations** — they describe what happens *given that a match occurs* (which requires the inserted value to already be present in A). They are geometric properties of the matching rule itself and hold regardless of the dealing distribution.
-2. The matching probability $p$, the state-evolution model, and the $M = \Theta(\sqrt{n})$, $T = O(n^{3/2})$ results are **mean-field, large-$M$ asymptotics** that assume matches remain possible throughout the process ($p > 0$) — i.e. A and the remaining B share at least one value, or B has internal duplicates. Under fully uniform dealing (§Game Rules), **15.95% of hands are trivially zero-score**: A∩B = ∅ **and** B has no internal duplicates, so $p \equiv 0$ from the first insertion — no match can ever occur and no optimal strategy exists. These hands are excluded from the training dataset (the generator filters `max_score == 0`); they fall outside the applicability domain of this asymptotic analysis, which instead describes the macroscopic behavior on the remaining ~84% of hands where scoring is possible.
-
-
-
-
+> **Applicability note.** Under fully uniform dealing, ~15.95% of hands are trivially zero-score (A∩B = ∅ and B has no duplicates); these fall outside the analysis (no match is ever possible) and are filtered from training.
 ## Research on a Specific Instance of the Original Problem
 
 ***In order to obtain concrete data for training AI and implementing a Unity game, we investigate a specific instance of the original problem where array A has length 6, array B has length 3, and K = 13.***
@@ -554,7 +411,7 @@ This means the **number of decision paths is roughly 16 times larger** than the 
 
 > **Crucially**, this estimate does **not** count final card combinations—it counts **decision sequences** (i.e., dynamic strategies). Because the simulation accounts for matching rules and the order-dependent nature of insertions (e.g., inserting B[0] then B[1] can yield a different outcome than the reverse), it captures the true **dynamic combinatorial complexity** of the game.
 
-Consequently, the exhaustive recursive search (`Recursive_StrategyAndScore`) must explore a decision tree whose size grows as $O(n^{3/2})$ under the mean-field model—this figure describes the *scale of the search tree*, not a per-strategy verification bound. Moreover, a single "matching" operation fundamentally alters **A**, coupling every decision to all subsequent ones (a long-range dependency reminiscent of TSP); this structural coupling, combined with the sheer tree size, makes exhaustive search infeasible at larger scales.
+Consequently, the exhaustive recursive search (`Recursive_StrategyAndScore`) memoizes on `(tuple(A), tuple(sorted(B_remaining)))`, collapsing the ~1360 *decision paths* per hand into ~249 distinct states — which is what makes the search tractable at (6, 3). But this state count is **exponential in |B|** (~7^|B|, see §Search Cost), because each match rewrites A into a new concrete list and the cache hit rate erodes as A's content diversifies. A single "matching" operation fundamentally alters **A**, coupling every decision to all subsequent ones (a long-range dependency reminiscent of TSP). Exact search is cheap at (6, 3) (~1 ms) only because |B| is small; each extra B card multiplies the cost several-fold, so the crossover to painful is reached within a few cards — which is the gap the surrogate model is meant to probe.
 
 ### NP-completeness Proof for the Exact-Score Decision Variant
 
@@ -610,15 +467,15 @@ The "score maximization" optimization problem and its directly corresponding "�
 
 ***Conclusion iii: From a computational difficulty perspective, these two problems are equivalent. Proving the NP-hardness of the "score ≥ K" decision problem is equivalent to proving the NP-hardness of the original optimization problem.***
 
-The exact-score decision variant `CARD_GAME_DEC_EQ` is NP-complete, which already illustrates the theoretical difficulty of precisely achieving a target score. In contrast, whether the optimization problem (and its "score ≥ K" decision version) is NP-hard remains an **open question**. Regardless of this open question, the combinatorial explosion of the decision space—quantified through the Monte Carlo estimate of decision-path counts and the static combinatorial upper bound—makes exact exhaustive search computationally infeasible at moderate scales, which motivates the surrogate modeling approach discussed below.
+The exact-score decision variant `CARD_GAME_DEC_EQ` is NP-complete, which already illustrates the theoretical difficulty of precisely achieving a target score. In contrast, whether the optimization problem (and its "score ≥ K" decision version) is NP-hard remains an **open question**. At the chosen scale, memoized exhaustive search is cheap (~249 states, ~1 ms) — but only because |B| is small; the state count is exponential in |B| (§Search Cost), so the NP-completeness and the measured exponential growth together are the real context for why a surrogate is worth studying. The approach below is a feasibility study: it probes whether a learned model can replace the search in a regime where the truth is still affordable, as a step toward scales where it is not.
 
 ### Discussion on Algorithm Optimization / Proposal of Surrogate Modeling
 
 **Top-Down: Memoization:**
-The combinatorial explosion of the decision space leads to an extremely large search space. We have already demonstrated that even for a small-scale instance with `length(A) = 6` and `length(B) = 3`, the decision space (measured as the number of decision paths) remains enormous. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B)))`, which collapses many insertion orders that converge to the same state. Memoization is the top-down implementation of dynamic programming—it caches each computed state on demand and reuses it the next time the same state is reached. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the number of visited states drops from ~1900 to ~290 per instance (≈6×) and end-to-end runtime improves ~1.6× at this scale (of which the `dict.fromkeys` value-deduplication contributes only ~1.1×, the memoization itself ~1.5×). The gain grows with the length of B.
+The combinatorial explosion of the decision space leads to an extremely large search space. We have already demonstrated that even for a small-scale instance with `length(A) = 6` and `length(B) = 3`, the decision space (measured as the number of decision paths, ~1360 per hand) remains enormous. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B)))`, which collapses many insertion orders that converge to the same state. Memoization is the top-down implementation of dynamic programming—it caches each computed state on demand and reuses it the next time the same state is reached. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the number of visited states drops to ~249 per hand at (6,3) (a ~5× reduction from the ~1360 decision paths). The gain grows with the length of B — but, as measured in §Search Cost, the *state count itself* grows exponentially (~7^|B|), so memoization delays but does not defeat the combinatorial explosion.
 
 **Why Not Bottom-Up: Tabulation:**
-The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is applicable. The question is only which implementation direction. An explicit bottom-up DP table (tabulation) is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table—most of it corresponding to states no real input ever reaches. The recursive search therefore adopts the top-down direction instead, which explores only the reachable states (the ~1900→~290 reduction above) and pays nothing for the unreachable ones.
+The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is applicable. The question is only which implementation direction. An explicit bottom-up DP table (tabulation) is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table—most of it corresponding to states no real input ever reaches. The recursive search therefore adopts the top-down direction instead, which explores only the reachable states and pays nothing for the unreachable ones.
 
 **Pruning / Heuristic Methods:**  
 Based on our understanding of the matching rules employed in `simulate_insertion_tool`, heuristic methods can in principle be leveraged to prune recursive branches at certain scales. However, hand-crafted heuristics risk encoding biases that conflict with learning a general surrogate, so this line was not pursued; the memoized exhaustive search above is sufficient at the tractable scale and serves as the ground-truth generator for the surrogate model.
@@ -661,7 +518,7 @@ I used a recursive exhaustive search algorithm to generate a training dataset, w
 
 I experimented with datasets of various sizes. 
 
-For the Transformer, larger datasets generally lead to better model performance. However, due to constraints on training time and hardware resources, extensive testing showed that **5 million samples** strike a good balance: it is large enough to yield strong performance, while further increasing the dataset size becomes impractical and yields diminishing returns.
+For the Transformer, larger datasets generally lead to better model performance. Due to constraints on training time and hardware resources, the model is trained on **2 million samples**.
 
 The **Transformer model** directly leverages the full training data: it learns from the triplets **(A, B, best_moves)**. By observing a large number of such examples, the Transformer attempts to learn the underlying mapping  
 $$
@@ -693,13 +550,14 @@ generate_training_data(num_samples=10000)
 >   tie-break pattern instead of the true set of optimal strategies, which surfaces as
 >   the order sensitivity that canonicalization was designed to eliminate (see
 >   **Canonicalization** under Feature Engineering).
-> - **Training must be made permutation-aware**: applying a random permutation to `B`
->   and remapping the labels accordingly (`permute_b=True`, see
->   `prepare_data_transformer`) exposes all tied-optimal orders to the model and
->   forces it to become permutation-invariant. The cost is a higher, unavoidable
->   cross-entropy floor (≈ the log of the average tied-set size, ~3.4 for this
->   problem), so total loss can no longer be used as the success metric — score-based,
->   tie-aware evaluation is the criterion that matters.
+> - **Training must be made permutation-aware**: canonicalizing `B` to a single
+>   deterministic order (`canonicalize_b=True`, see **Canonicalization** under
+>   Feature Engineering) collapses every tied-optimal order to the same canonical
+>   input. The cost is a higher, unavoidable cross-entropy floor (≈ the log of the
+>   average tied-set size, ~3.4 for this problem), so total loss can no longer be
+>   used as the success metric — score-based, tie-aware evaluation is the criterion
+>   that matters. (An earlier random-permutation augmentation, `permute_b`, was
+>   tried and rejected — see EXPERIMENT_NOTES §6.2.)
 
 Here is a key point:
 
@@ -709,7 +567,7 @@ The length of `best_moves` is not always 3. This occurs when, after playing two 
 
 Since A and B are randomly generated using the `deal_cards_tool`, the dataset needs to be deduplicated via Python's `set`, followed by format inspection and exception handling ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/json/dedpu.py#L4)).
 
-Finally, we obtain the training dataset, named `data_Trans_fill.json`, containing the generated samples. Here is an example sample:
+Finally, we obtain the training dataset, `data_uniform_tie_2m.jsonl`, containing the generated samples. Here is an example sample:
 
 ```json
 {
@@ -720,11 +578,11 @@ Finally, we obtain the training dataset, named `data_Trans_fill.json`, containin
 }
 ```
 
-The Transformer dataset `data_TR.json` is generated and processed the same way ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Get_trainingset_huge.py)); due to its size, multiprocessing accelerates generation, and the JSON is converted to JSONL for streaming loading (5 million samples before deduplication).
+The dataset is generated by [`Get_trainingset.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Get_trainingset.py): fully uniform dealing, recursive truth, filtering of `max_score == 0` hands, streaming JSONL output. The `pos_ties` (all tied-optimal position tuples) are precomputed separately by `prep_tie_pos.py` for the `pos_cls` training target.
 
 ## 2. Implementation of the Transformer Model Algorithm
 
-I employed a standard Transformer model. During training, the inputs are **A**, **B**, and $best\_moves$. During inference, **A** and **B** serve as input features, while $best\_move$ acts as the target label for computing the loss function, thereby guiding model optimization (i.e., the supervised learning target).
+I employed a standard Transformer model. During training, the inputs are **A**, **B**, and $best\_moves$ as the supervised target (the order head learns the play sequence, the position head learns the insertion indices). During inference, only **A** and **B** are needed; the model outputs the predicted strategy directly.
 
 Initially, I attempted a more streamlined implementation of this Transformer training, but encountered issues such as slow convergence, gradient explosion, and the inability to flexibly terminate training manually. Consequently, in addition to early stopping and gradient clipping, I incorporated learning rate warm-up, cosine annealing, and graceful shutdown with signal handling to accelerate training without compromising performance.
 
@@ -736,7 +594,7 @@ Source: [`AI_algorithm/Trans.py`](https://github.com/tcita/card-game-ai/blob/mas
 
 The model and its data pipeline are conventional; only the design choices specific to this task are called out below.
 
-**Two-head output.** `TransformerMovePredictor` produces two predictions per hand: the **order** in which to play the three B cards, and the **position** in A to insert each. The order head is a `CrossEntropyLoss` over the 3! play sequences; the position head is either an `MSELoss` over insertion indices (regression) or a 9-way classification head with an illegal-position mask (`pos_cls=True`, the current setting - regression was prone to rounding onto illegal integer positions).
+**Two-head output.** `TransformerMovePredictor` produces two predictions per hand: the **order** in which to play the three B cards, and the **position** in A to insert each. The order head predicts, step by step, which B element to play next (3-way cross-entropy per step, decoded into a permutation); the position head is either an `MSELoss` over insertion indices (regression) or a 9-way classification head with an illegal-position mask (`pos_cls=True`, the current setting — regression was prone to rounding onto illegal integer positions).
 
 **Inference fast-path.** `Transformer_predict` short-circuits the trivially zero-score hands - when $A \cap B = \emptyset$ and **B** has no duplicates, no match can ever form, so any strategy scores 0 and a default move is returned without running the model. (Such hands are already filtered from training data; the guard exists for inference on raw deals.)
 
@@ -794,7 +652,7 @@ The optimal score for a hand is independent of the order of **B** — any permut
 
 **Why not modify the architecture (set-based pooling).** The first idea was to treat **B** as an unordered set — strip **B**'s positional encoding and aggregate with a permutation-invariant pooling function, à la Set Transformer. This *did* achieve permutation invariance, but at a clear cost in accuracy. The task is not pure set processing: the final decision — which **B** element to insert at which position in **A** — is a relational reasoning problem that depends on $B_i$ vs $A_j$ and $B_i$ vs the *ordered* structure of **A**. Premature set-level abstraction collapses the per-element detail that precise placement needs. Both extremes — fully ordered and fully set-based — are wrong here.
 
-**Canonicalize the input instead.** Rather than fight the architecture, the model keeps its standard ordered Transformer (positional encoding intact, **A** processed in order) but is forced to see **B** in a single canonical order regardless of how it was dealt. At inference, $\sigma = \mathrm{argsort}(B)$ (stable ascending sort) is applied: **B** is reordered to $B_\text{in} = [B[\sigma_k]]$, the model predicts an order relative to $B_\text{in}$, and the output indices are mapped back via $\sigma$ to the caller's original **B** indexing. The same canonicalization is applied as a training augmentation (`permute_b` / `canonicalize_b`), so every **B** permutation reduces to the same canonical input. The model is permutation-invariant *by construction* — not because it learned to ignore order, but because it never sees a non-canonical order.
+**Canonicalize the input instead.** Rather than fight the architecture, the model keeps its standard ordered Transformer (positional encoding intact, **A** processed in order) but is forced to see **B** in a single canonical order regardless of how it was dealt. At inference, $\sigma = \mathrm{argsort}(B)$ (stable ascending sort) is applied: **B** is reordered to $B_\text{in} = [B[\sigma_k]]$, the model predicts an order relative to $B_\text{in}$, and the output indices are mapped back via $\sigma$ to the caller's original **B** indexing. The same canonicalization is applied during training (`canonicalize_b=True`), so every **B** permutation reduces to the same canonical input. The model is permutation-invariant *by construction* — not because it learned to ignore order, but because it never sees a non-canonical order. (This is distinct from, and mutually exclusive with, the earlier `permute_b` random-permutation augmentation, which was tried and rejected — see EXPERIMENT_NOTES §6.2.)
 
 The value-identity column ($b/13$) above is what makes this work with a *shared* positional encoding for **B**: since every **B** row carries its raw value, the model can distinguish elements even when they share one position. This is the "middle ground" the set-pool failure pointed to — keep the ordered machinery, but collapse **B**'s order freedom at the input boundary.
 
@@ -808,122 +666,27 @@ Current configuration: 2M samples, batch 2048, lr_max 3e-4, warmup 5, patience 1
 
 ## 3. Evaluation Process Introduction
 
+The model is evaluated against exhaustive ground truth under a **fair protocol**, implemented in [`compare_en_metrics.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/compare_en_metrics.py). The protocol is designed so that the evaluation distribution matches the real game rules and the success criterion reflects true optimality, not label-matching.
 
-I evaluate the two models as follows:
+### Fair protocol
 
-The entire evaluation process is driven by the core function `Compare_TwoModel(model, other_model, rounds)` (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/two_model_comparing.py#L130)), which can be broken down into the following key steps:
+- **Test hands**: generated fresh each round by `deal_cards_tool()` (fully uniform dealing, no constraint forcing B into A). Hands with `max_score == 0` (A∩B = ∅ and B has no duplicates) are filtered out, consistent with training — they have no optimal strategy and would inject label noise.
+- **Ground truth**: for each hand, `recursive_StrategyAndScore()` computes the true `max_score` by exhaustive recursive search. This is recomputed at evaluation time, **not** read from training labels — so the evaluation is not biased by the generator's tie-breaking.
+- **Model output → score**: the model returns only a strategy (`move`), never a score. The achieved score is computed by actually simulating the moves via `strategy_TrueScore(A, B, move)`. Since a simulation can only score ≤ the optimal, the bias (truth − achieved) is always ≥ 0.
+- **Tie-aware accuracy**: a hand is counted as correct when the achieved score **equals** `max_score`, not when the predicted move matches the training label. Most hands admit several tied-optimal strategies (§1); an exact-match criterion would wrongly penalize equally-optimal alternatives.
 
-### Step 1: Initialization and Loop Testing
+### Metrics
 
-- **Set test rounds**: The function receives a `rounds` parameter that determines how many independent tests to perform. Here, the number of tests is **20,000**.
-- **Loop to generate test cases**: In each iteration, a new set of test data `A` and `B` is generated through the `deal_cards_tool()` function (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py#L125)). The data in each round is randomly independent, ensuring the generalization ability of the model evaluation.
-
-### Step 2: Model Prediction and Performance Recording
-
-For each round of generated `A` and `B`:
-
-#### Call models to obtain strategies:
-- The `TestModel_with_given_A_B(model, A, B)` function (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/two_model_comparing.py#L61)) is used to test the Transformer model.
-- Inside this function, each model predicts the best three-step operation strategy `move` based on the current state of `A` and `B`. This `move` defines which card from `B` should be played first and at which position in `A` it should be inserted.
-
-#### Calculate true score:
-- The model returns only the strategy (`move`) it considers best, **not the score predicted by the model itself**.
-- The actual score is then computed by simulating the moves step by step via `strategy_TrueScore(A, B, move)` (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py#L7)).
-
-#### Record runtime:
-- The `TestModel_with_given_A_B` function precisely records the time each model takes from receiving data to returning a strategy, used to evaluate the computational efficiency of the model.
-
-### Step 3: Obtaining "Ground Truth"
-
-In each round, the code also calls the previously mentioned `recursive_StrategyAndScore()` function, which uses **exhaustive recursive search** to calculate:
-- The **theoretical maximum score** (`true_score`) achievable under the current combination of `A` and `B`
-- The corresponding **optimal strategy** (`true_move`) that achieves this score
-
-This evaluates both models against the best possible outcome.
-
-### Step 4: Data Aggregation and Analysis
-
-When all `rounds` are completed, the code collects two core datasets: the score list of the Transformer model, and the list of theoretical maximum scores for each round. Next, detailed data analysis is performed:
-
-#### Descriptive Statistics (`compute_statistics`):
-For each model's score list and the ground truth list, basic statistical data is calculated and printed:
-- **Mean**: Average performance of the model
-- **Median**: Typical performance excluding the influence of extreme values
-- **Standard Deviation (std_dev)**: Stability of model performance. Smaller standard deviation indicates more stable model performance
-- **Min/Max**: Upper and lower bounds of model performance
-
-#### Mean Squared Error (MSE):
-- Calculates the mean squared error between each model's scores and the true maximum scores
-- MSE effectively measures the magnitude of prediction deviation; smaller values indicate results closer to the optimal solution
-
-#### Inferential Statistical Tests (`compute_statistical_tests`):
-
-Analyzes the **bias** between model scores and ground truth.
-
-#### Paired t-test:
-- Used to test whether the difference between "the model's average score" and "the average of ground truth" is **statistically significant**
-- **p-value** is the core metric. If $p < 0.05$, the difference between model scores and ground truth is considered significant, not caused by random factors
-
-#### Effect Size Analysis (Cohen's d):
-- The t-test only tells us whether the difference is "significant," but doesn't indicate how "large" this difference is
-- Cohen's d measures the **actual size or impact degree** of the difference (very small, small, medium, large)
-
+Descriptive statistics (mean/median/std/min/max), MSE vs `max_score`, bias analysis, and a paired t-test with Cohen's d are computed over the achieved-score vs true-score lists — Tables 1–3 in §5. Crucially, these single-shot metrics **cannot detect order sensitivity**: a model can score well on average yet give different predictions for permutations of the same hand. A fourth table (Table 4) exhausts all value-distinct permutations of B per hand and measures whether each reaches `max_score` — this is the metric that distinguishes a model that learned the strategy from one that memorized the generator's distribution (see EXPERIMENT_NOTES §6.10 for why the single-shot tables alone are misleading).
 ## 4. Dataset Preprocessing
 
-We pad `best_moves` shorter than 3 to length 3 (see the decision above): the missing move indices are filled with placeholder `[i, 0]` entries. The deduplication and format handling below apply to the padded dataset.
+We pad `best_moves` shorter than 3 to length 3 (see the decision in §1): the missing move indices are filled with placeholder `[i, 0]` entries. The generator ([`Get_trainingset.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Get_trainingset.py)) does fully uniform dealing, computes the recursive `max_score`, filters out `max_score == 0` hands, and streams the padded samples to JSONL.
 
-
-Training Set Generation Code"
-
-```python
-def generate_training_data(num_samples=10000):
-    dataset = []
-    for i in range(num_samples):
-        # Initialize A, B
-        A, B = deal_cards_tool()    
-        max_score, best_moves = recursive_StrategyAndScore(A, B)
-        
-        # Ensure that the first element of each of the 3 sub-arrays in the 2D array best_move is distinct
-        # (because only 3 operations can be performed, each can only be 0, 1, or 2, and each operation index is unique)
-        whole = [0, 1, 2]
-        current_rows = set(move[0] for move in best_moves)
-        remaining = [i for i in whole if i not in current_rows]
-        
-        """
-        This uses the "padding" implementation
-        If using the "skipping" strategy, change to: if len(best_moves) != 3: continue
-        """
-        for i in remaining:
-            if len(best_moves) < 3:
-                best_moves.append([i, 0])
-                
-        dataset.append({"A": A, "B": B, "max_score": max_score, "best_moves": best_moves})
-        
-    with open("data.json", "w") as f:
-        json.dump(dataset, f, indent=4)
-
-generate_training_data(num_samples=10000)
-```
-
-### Deduplication Processing
-
-
-**`data_transformer_fill.json`**:
-```
---- Deduplication Results ---
-Original number of records: 5,000,000
-Number of records after deduplication: 4,989,455
-Number of duplicate records removed: 10,545
-Duplication rate: approximately 0.21%
-```
-
-This is extremely small and validates the previously discussed "massive decision space" in the algorithm section. Note that this duplication rate measures the *instance* level (the same `(A, B)` occurring across the 5M random samples), which is a different quantity from the memoization hit rate *within* a single recursive search; the two should not be conflated.
-
-Since 5M data is quite large, I converted it to **JSONL format** here, which helps improve efficiency.
+Since the (A, B) space is large relative to the sample count, duplicate instances across random samples are rare (sub-percent); the dataset is deduplicated via Python's `set` ([`dedpu.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/json/dedpu.py)) before training. Note that this instance-level duplication rate — the same `(A, B)` occurring across independent random samples — is a different quantity from the memoization hit rate *within* a single recursive search; the two should not be conflated.
 
 ## 5. Algorithm Performance Comparison
 
-**Test Configuration:** 20,000 test rounds under the fair protocol (uniform dealing via `deal_cards_tool` + recursive ground-truth `max_score`), tie-aware score equality.
+**Test Configuration:** under the fair protocol (uniform dealing via `deal_cards_tool` + recursive ground-truth `max_score`), tie-aware score equality.
 **Comparison Objects:** Transformer vs Ground Truth
 
 ### Table 1: Performance Metrics
@@ -962,7 +725,7 @@ Since 5M data is quite large, I converted it to **JSONL format** here, which hel
 
 ### Table 4: Permutation Invariance
 
-A single-shot score (Tables 1–3) cannot detect order sensitivity — a model can score well on average yet still give different predictions for permutations of the same hand. This table exhausts all value-distinct permutations of **B** per hand and measures whether each reaches the optimal `max_score` (generated by `compare_en_metrics.py`, Table 4).
+A single-shot score (Tables 1–3) cannot detect order sensitivity — a model can score well on average yet still give different predictions for permutations of the same hand. This table exhausts all value-distinct permutations of **B** per hand and measures whether each reaches the optimal `max_score` (generated by `compare_en_metrics.py`).
 
 | Metric | Transformer | Ground Truth |
 |------------------------|-------------|--------------|
@@ -970,17 +733,6 @@ A single-shot score (Tables 1–3) cannot detect order sensitivity — a model c
 | **Optimal permutations (ratio)** | _pending_ | 1.000 |
 
 The Transformer column is expected to reach ~1.000 by construction under canonicalization (see **Canonicalization** under Feature Engineering); deviations would indicate a canonicalization bug rather than a learned limitation.
-
-### Table 5: Generalization (out-of-distribution length)
-
-Trained at $|A|=6, |B|=3$. This table evaluates on larger hands ($|A|=9$) to test whether the model learned a transferable strategy or memorized the training scale (generated by `generalization_test.py`).
-
-| Metric | Transformer | Ground Truth |
-|------------------------|-------------|--------------|
-| **Average Score** | _pending_ | _pending_ |
-| **MSE vs max_score** | _pending_ | - |
-
-_Numeric values are filled from the fair-protocol run after the canonicalize + pos_cls retrain._
 
 ---
 
@@ -1009,7 +761,7 @@ From the experimental data, the **Transformer** aligns well with the ground-trut
 
 The Transformer's prediction results align well with ground truth across all core metrics with small errors, making it a sound surrogate for the exhaustive search.
 
-**Common weakness:** Both have suboptimal extreme value predictions. I believe this is due to the proportion of extreme value points at the distribution edges in the training set, and it's possible that certain score ranges with high bias encountered out-of-distribution samples.
+**Common weakness:** The Transformer has suboptimal extreme-value predictions. I believe this is due to the proportion of extreme value points at the distribution edges in the training set, and it's possible that certain score ranges with high bias encountered out-of-distribution samples.
 
 ---
 
@@ -1059,7 +811,7 @@ Unity's programming paradigm differs significantly from general software develop
 
 I developed based on the Unity community framework, where the key points at the code level are: understanding the logic and complex inheritance relationships of the framework APIs, and how to use various APIs combined with Unity components for programming to achieve the desired functionality. This is difficult to describe in words and somewhat disconnected from the main theme of this document. Therefore, I present C4 model diagrams of the Unity architecture I designed and implemented to explain this Unity client, focusing our attention on the software architecture:
 
-Using draw.io to create C4 model drafts, then writing DSL scripts and rendering them as PNG format images:
+Using draw.io to create C4 model drafts, then writing DSL scripts and rendering them as SVG format images:
 
 ### C4 Model Architecture Diagrams
 
@@ -1215,23 +967,18 @@ This is the hockey-stick identity (can be proven by continuously recursively exp
 
 **Q: Since the special case discussed in this paper can be completely solved by exhaustive search, why use AI?**
 
-**A:** The article uses extensive content and various technical methods to discuss the time consumption at this scale, proving that at the critical point around this data scale (|A|=6, |B|=3), AI agents are feasible, and after parallel optimization can achieve the speed of exhaustive search, but it is unnecessary. This doesn't mean that using AI at this scale is the optimal solution in application, but rather before the discussion, the range of this critical point was unknown and lacked proof, and the choice and effectiveness of the research tools used were also unknown.
+**A:** At this scale, memoized exhaustive search is in fact cheap — the recursive search visits ~249 states per hand, runs in ~1 ms. But it is cheap only because |B| is small: the state count is **exponential in |B|** (~7^|B|, see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. The work is a **feasibility study of surrogate modeling** — taking a small special case where ground truth is cheap and exact, and asking whether a learned model can replace the search. It does not claim to have produced something broadly useful; it is a small, self-contained test of one workflow.
 
 **Q: Why is the scale of the special case so small?**
 
-**A:** The time complexity analysis and search space scale analysis all indicate that exhaustive search is infeasible at large scales. However, the workflow in this paper is feasible with very small-scale data. It's small enough to conveniently and accurately obtain training sets through exhaustive search, verify the accuracy of AI methods, and at this scale it's already large enough to study its characteristics and draw some conclusions. Therefore, in larger-scale situations, these workflows and conclusions also provide some replicable and verifiable ideas for reference.
+**A:** Precisely so that exhaustive search can generate accurate ground truth and verify the surrogate against it. The scale is large enough to expose the real difficulties of the task (permutation invariance, tie-aware labels, position legality), yet small enough that the truth is cheap. The workflow — truth generation, tie-aware training, fair-protocol evaluation — is the transferable part; the specific conclusions are tied to this scale.
 
 **Q: What directions are there for further research?**
 
-**A:** As discussed in the article, the final AI model obtained - the hybrid strategy Transformer - in my pursuit of better generalization and robustness, lost optimization based on the special case and created design conflicts, resulting in poor performance. This requires more detailed and in-depth research.
+**A:** The honest answer is that this is a small first step and the ceiling is unknown. Two observations stand out:
 
-Moreover, as data scale increases, it inevitably brings higher complexity, along with more complex modeling requirements. This is very likely to reveal the limitations and bottlenecks of current approaches, but this is the necessary path to research valuable "paradigms". All attempts in this paper are just a tiny first step at the beginning.
-
-All implementation methods in this paper are based on supervised learning, which is still limited by training sets obtained through exhaustive algorithms or collected through other means, as well as manually defined features. If deep exploration proves that Transformers are fundamentally infeasible, in order to implement more general AI models, we can consider incorporating reinforcement learning mechanisms to allow AI to achieve automatic deep reasoning and planning, making final decisions.
-
-From an engineering perspective, we can also look at the client and take further mixing steps. Without using recursive exhaustive search with such time complexity, we can add a simple custom greedy strategy algorithm to the client. Because although the Transformer's ability to capture correlations between elements has greatly improved MSE, it actually conflicts with the greedy strategy. In some cases, it may lower the minimum score of special cases due to being overly conservative. We can use this point to design algorithms and mix server strategies. The cost of greedy algorithms is extremely small, and I think this is a valuable engineering attempt.
-
-However, making good use of AI agent models, this heuristic method, to handle generalized hard combinatorial problems is beyond what I can currently accomplish.
+- The combinatorial explosion lives in the *decision paths* (~1360), which memoization collapses to *states* (~249 at |B|=3). But the state count itself grows exponentially (~7^|B|, §Search Cost) — memoization delays the explosion, it does not remove it. The crossover where exact search becomes painful is reached within a few extra B cards.
+- Everything here is supervised, bounded by training sets from exhaustive search and by hand-defined features. If the surrogate approach is to scale beyond where ground truth is cheap, it would likely need reinforcement learning (self-play / planning without an exact teacher) rather than more of the same supervised recipe.
 
 This is my project's source code link: [**...**](https://github.com/tcita/card-game-ai/)
 
