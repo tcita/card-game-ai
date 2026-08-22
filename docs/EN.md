@@ -842,10 +842,7 @@ This is the hockey-stick identity (can be proven by continuously recursively exp
 
 **Q: What directions are there for further research?**
 
-**A:** The honest answer is that this is a small first step and the ceiling is unknown. Two observations stand out:
-
-- The combinatorial explosion lives in the *decision paths*, which memoization collapses to *states* (~250 at |B|=3). But the state count itself grows exponentially (~7^|B|, §Search Cost) — memoization delays the explosion, it does not remove it. The crossover where exact search becomes painful is reached within a few extra B cards.
-- Everything here is supervised, bounded by training sets from exhaustive search and by hand-defined features. If the surrogate approach is to scale beyond where ground truth is cheap, it would likely need reinforcement learning (self-play / planning without an exact teacher) rather than more of the same supervised recipe.
+**A:** This is a small first step and the ceiling is unknown. Everything here is supervised, bounded by training sets from exhaustive search and by hand-defined features. The surrogate reaches ~0.85 tie-aware accuracy at |B|=3, where exact truth is cheap (~1 ms); the hard regime is where truth stops being cheap (the state count grows ~7^|B|, §Search Cost). Scaling into that regime would likely need reinforcement learning (self-play / planning without an exact teacher) rather than more of the same supervised recipe, which is bounded by what the exact search can label.
 
 The Unity client is a demo frontend only; the full project is not redistributed because it depends on third-party asset packs whose licenses forbid it, and a clone without those assets would be unrunnable. The client-side integration scripts (`Server_Manager.cs` for the HTTP protocol, `AI_turn.cs` for mapping the predicted move onto cards) are provided under `unity_client/` in this repo. The communication protocol is fully specified — `POST /predict` with `{A, B}` → `{success, predicted_move}` (see `unity_client/README.md`) — so any HTTP client can drive the server; Unity is not required.
 
