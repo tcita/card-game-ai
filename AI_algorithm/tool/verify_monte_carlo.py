@@ -1,5 +1,5 @@
 """
-重跑蒙特卡洛（EN.md §470 协议）对比两种发牌，并量化 0 分样本。
+重跑蒙特卡洛（manual.md §470 协议）对比两种发牌，并量化 0 分样本。
 
 协议：随机选 B 一张 + 随机位置插入，记录插入后 A 长度分布（A1）。
   - deal_cards_tool：B[0] 强制与 A 相交（当前实现）
@@ -38,7 +38,7 @@ def deal_uniform(rnd):
 
 
 def monte_carlo_length(deal_fn, trials, seed=0):
-    """EN.md §470 协议：随机选 B 一张、随机位置插入，记录 A1 长度分布 + 期望。"""
+    """manual.md §470 协议：随机选 B 一张、随机位置插入，记录 A1 长度分布 + 期望。"""
     rnd = random.Random(seed)
     counts = Counter()
     total = 0

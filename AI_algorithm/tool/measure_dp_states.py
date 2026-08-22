@@ -1,7 +1,7 @@
 """测量 memoized recursive_StrategyAndScore 的状态数随 |B| 的增长，
 并分解状态组成（按 B_remaining 层 × A 长度）。
 
-背景：EN.md §Search Cost。带 memo 的总搜索成本 = distinct 状态数。
+背景：manual.md §Search Cost。带 memo 的总搜索成本 = distinct 状态数。
 本脚本实测之：状态数随 |B| 指数增长 ~7^|B|，而非 mean-field 推导的 Θ(n^{3/2})。
 原因——cache key 是 (tuple(A), sorted(B_remaining))，A 的内容多样性
 （不只长度）驱动状态数，mean-field 只看长度。

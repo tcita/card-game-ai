@@ -1,14 +1,14 @@
 """
-EN.md §8 Algorithm Performance Comparison —— 公平协议复刻
+manual.md §8 Algorithm Performance Comparison —— 公平协议复刻
 
-用 EN.md 第8节的三张表指标（性能/偏差/统计检验）+ Table4 置换不变性，在公平协议下
+用 manual.md 第8节的三张表指标（性能/偏差/统计检验）+ Table4 置换不变性，在公平协议下
 对比两个 transformer 模型（默认 v1 vs canon2m）+ Ground Truth (暴力递归 max_score)。
 
 注：GA 已从仓库移除。v1（6维+future_score）与 canon2m（7维）在 future_score 清理、
 特征 7→6 维后评测失效，需重训后才能得到有效数字。本脚本结构保留，重训后可直接用。
 
-公平协议（相对 EN.md 原始统计的修正）：
-  EN.md 原统计基于生成器存储的 best_moves（有偏：pos 单条任选、order 偏分布），
+公平协议（相对 manual.md 原始统计的修正）：
+  manual.md 原统计基于生成器存储的 best_moves（有偏：pos 单条任选、order 偏分布），
   评测分布与生成器分布重合 → 指标虚高。本脚本改为：
     1. 测试集：每轮 deal_cards_tool() 均匀抽取新手牌
     2. 真值：每轮 recursive_StrategyAndScore 现算 max_score
@@ -191,7 +191,7 @@ def main():
     print("\n注：bias = 真值 - 预测 ≥ 0（strategy_TrueScore 必 ≤ max_score）；")
     print("    公平协议（均匀发牌+递归真值），不继承生成器标签偏见。")
 
-    # === Table 4: 置换不变性（EN.md §8 指标看不到的关键维度）===
+    # === Table 4: 置换不变性（manual.md §8 指标看不到的关键维度）===
     print("\n=== Table 4: Permutation Invariance (排列敏感性) ===")
     print("（每手牌遍历 B 全部 6 种值排列；n_perm 手）")
     import itertools as _it

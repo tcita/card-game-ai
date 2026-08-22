@@ -1,6 +1,6 @@
 # Unity Client (Integration Scripts Only)
 
-This folder holds the **client-side integration scripts** that drive the card-game demo frontend shown in the README/`docs/EN.md`. The full Unity project is **not** redistributed here.
+This folder holds the **client-side integration scripts** that drive the card-game demo frontend shown in the README/`docs/manual.md`. The full Unity project is **not** redistributed here.
 
 ## Why only the scripts?
 
@@ -23,4 +23,4 @@ Response: { "success": true, "predicted_move": [[0,4],[2,6],[1,8]] }
 
 Card values: `J=11, Q=12, K=13`. `A` holds 6 distinct values; `B` holds 3 (repeats allowed).
 
-Any HTTP client that speaks this protocol can drive the server — Unity is not required. See `docs/EN.md` → *Running the Server* and *Game Demo Demonstration*.
+Any HTTP client that speaks this protocol can drive the server — Unity is not required. See `docs/manual.md` → *Running the Server* and *Game Demo Demonstration*.

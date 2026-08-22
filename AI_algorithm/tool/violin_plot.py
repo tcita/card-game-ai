@@ -1,5 +1,5 @@
 """
-EN.md §5 (Algorithm Performance Comparison) —— 真值 vs Transformer 得分分布小提琴图。
+manual.md §5 (Algorithm Performance Comparison) —— 真值 vs Transformer 得分分布小提琴图。
 
 复用 compare_en_metrics.py 的公平协议：均匀发牌 deal_cards_tool + 递归现算 max_score，
 strategy_TrueScore 得模型实际得分（必 ≤ max_score）。产出配对 (true, pred) 分数数组并画 violin。

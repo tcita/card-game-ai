@@ -11,11 +11,11 @@
 > - 置换不变性（全排列达最优）**0.823**，达最优排列占比 **0.826**
 > - order 错误 **0.0%**，pos 错误 **~15.4%**（均差 20.1）——文档原 13% 同源 stale
 > - mean bias 2.91、MSE 72.59、Cohen's d 0.364
-> §6.15 的 0.726/0.850/13% 及"2M 红利≈0"叙事均基于旧测量，**不应再引用**；2M→30万 的 scaling 对比因 poscls01（7维+future_score）已无法重测，结论作废。EN.md 已改用验证后数字。
+> §6.15 的 0.726/0.850/13% 及"2M 红利≈0"叙事均基于旧测量，**不应再引用**；2M→30万 的 scaling 对比因 poscls01（7维+future_score）已无法重测，结论作废。manual.md 已改用验证后数字。
 >
 > Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13/§6.15）是提升 tie-aware 的有效杠杆。
 > **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，已被 poscls2m（6维）取代。
-> **已完成：** poscls2m 训练 + 评测；EN.md 文档重构；mean-field Θ(n^{3/2}) 证伪 + 指数分析（§8.2）；compare_en_metrics/two_model_comparing seeding 与分母 bug 修复。
+> **已完成：** poscls2m 训练 + 评测；manual.md 文档重构；mean-field Θ(n^{3/2}) 证伪 + 指数分析（§8.2）；compare_en_metrics/two_model_comparing seeding 与分母 bug 修复。
 
 ---
 
@@ -25,7 +25,7 @@
 - 生成器（Get_trainingset.py）用递归枚举求 `max_score` + 一条随机最优解 `best_moves`，但有**标签偏见**：
   - (2,1,0) 顺序恒为 0%，(1,0,2)/(2,0,1) 仅 ~0.4%（5M 文件）或 ~4.5%（重新生成的 10k 测试集）。
   - pos 标签 = 504 种位置组合里随机挑的一条，平均每手有 ~48 条等分位置。
-- 目标（对应 docs/EN.md Section 15）：解决**置换不变性**（B 排列变化时模型仍应给出等价最优策略）与长尾问题。
+- 目标（对应 docs/manual.md Section 15）：解决**置换不变性**（B 排列变化时模型仍应给出等价最优策略）与长尾问题。
 
 ---
 
@@ -116,9 +116,9 @@
 ### 6.1 诊断
 - 特征工程对排列"内容不变、只换行序"（实证 B=[10,2,7] 等：排列仅交换 B 行）。
 - 但 `future_score_ratio` 列（`calculate_future_score_default(A, B[i+1:])`）**内容级依赖书写顺序**：同一值 7，future_score 可为 0/46/56。
-  - 注：`future_score` 本是递归/GA 的剪枝启发式估计（EN.md §611，估"剩余 B 还能贡献多少分"），按当前 B 书写顺序的 `B[i+1:]` 累积计算。它被误用成了"区分 B 元素身份的信号"——同一张牌因在 B 中行位置不同而得到不同特征值。这能解释 nofs（去掉它）无效：模型会改走别的位置捷径；也指向 canonicalize（规范化输入顺序）能直接消灭病根。
+  - 注：`future_score` 本是递归/GA 的剪枝启发式估计（manual.md §611，估"剩余 B 还能贡献多少分"），按当前 B 书写顺序的 `B[i+1:]` 累积计算。它被误用成了"区分 B 元素身份的信号"——同一张牌因在 B 中行位置不同而得到不同特征值。这能解释 nofs（去掉它）无效：模型会改走别的位置捷径；也指向 canonicalize（规范化输入顺序）能直接消灭病根。
 - 模型把"行位置/书写顺序"当信息：同一手牌 `(9,13,7)` 解码 order=[0,2,1]，`(9,7,13)` 解码 order=[1,0,2]——自相矛盾。
-- 设计依据（EN.md §414）：pos 是相对**当前** A 的插入索引，与 B 索引无关，故 B 排列变化时 pos 目标不变。因此任何 B 重排（permute_b/canonicalize）的标签 remap 只改 order 行、pos 不动。
+- 设计依据（manual.md §414）：pos 是相对**当前** A 的插入索引，与 B 索引无关，故 B 排列变化时 pos 目标不变。因此任何 B 重排（permute_b/canonicalize）的标签 remap 只改 order 行、pos 不动。
 
 ### 6.2 特征层修复实验（3 组，均无效）
 
@@ -183,10 +183,10 @@
 
 ### 6.7 方向 C：输入规范化 canonicalize（当前主攻）
 - **原理**：训练+推理都把 B 按 `argsort` 确定性升序后再喂特征工程，输出 order 用 `sigma=argsort(B)` unsort 回调用方 B 空间。任意 B 排列→同一升序输入→同一输出，**结构性置换不变**（与 setpool 同级硬保证），但保留原架构全部表达力（无 1.68 loss 天花板）。`future_score` 随之在升序顺序上算 → §6.1 病根（特征内容级依赖书写顺序）直接消失。推理零成本（排 3 个数）。
-- **unsort 数学**：pos 相对当前 A、不随 B 排列变化（EN.md §414），故只 remap order 行：`moves[k] = [sigma[order[k]], pos[k]]`。
+- **unsort 数学**：pos 相对当前 A、不随 B 排列变化（manual.md §414），故只 remap order 行：`moves[k] = [sigma[order[k]], pos[k]]`。
 - **测试脚本验证（套在 tie2m 上，未训练，仅验证 wrapper 正确性）**：
   - logits 层：升序输入下跨 6 种 B 排列，`(order_logits, pos_preds)` 完全一致 0/39 手 → **结构性保证在 logits 层硬成立**。
-  - moves 层一致率：tie2m 原始 0.29 → 套 canonicalize 0.87（n=60）。未到 1.0 的两个原因：(a) B 允许重复值（EN.md §84），stable argsort 对同值元素的相对序随输入排列变化 → 重复 B 手牌 full=0；(b) tie2m 在升序输入下 logits 近并列（0.41/0.48/0.60），`sort_order` 贪心解码出非法 order（如 [2,0,2]）触发 `randperm` 随机回退 → 解码层噪声。
+  - moves 层一致率：tie2m 原始 0.29 → 套 canonicalize 0.87（n=60）。未到 1.0 的两个原因：(a) B 允许重复值（manual.md §84），stable argsort 对同值元素的相对序随输入排列变化 → 重复 B 手牌 full=0；(b) tie2m 在升序输入下 logits 近并列（0.41/0.48/0.60），`sort_order` 贪心解码出非法 order（如 [2,0,2]）触发 `randperm` 随机回退 → 解码层噪声。
 - **关键坑（解码器随机性）**：`sort_order` 对非法 order 用 `torch.randperm` 随机替换，使**同一输入两次调用给不同 moves**。这不影响 tie-aware 质量评测（测"策略好不好"），但会向置换一致率注入纯噪声。canonicalize 训练的新模型若 logits 分得开，非法 order 消失，该噪声自消——故 moves 层一致率对新模型是公平指标，无需改解码器。
 - **与 consist 的关系**：consist 是"逼模型内部克服位置捷径"（软约束，可能沿 §6.6 trade-off 曲线下滑）；canonicalize 是"让捷径不存在"（硬消除病根，不碰 trade-off）。两者互斥（确定性 vs 随机排列）。
 
@@ -223,8 +223,8 @@
 - **一致率 0.880 略低于 canon01 的 0.925**：2M 模型 logits 分得更开、更多样本学到"不同排列给不同但都合法的策略"（非结构性破坏，结构性保证仍在 logits 层成立），属正常波动。
 - **结论：canonicalize 是 Section 15 置换不变性问题的答案。** 消除 §6.1 病根（future_score 书写顺序依赖）而非牺牲表达力，绕开 §6.6 trade-off，2M 规模下同时拿下质量与排列一致性。推理零成本（排 3 个数），严格优于 vote 兜底（6×成本、~0.78）。
 
-### 6.10 EN.md §8 指标复刻（公平协议）+ 指标体系本身的缺陷
-- 用 EN.md §8 三张表指标（性能/偏差/t检验/Cohen's d）在公平协议下对比 GA / v1 / canon2m / 暴力递归真值（`AI_algorithm/tool/compare_en_metrics.py`，n=2000）：
+### 6.10 manual.md §8 指标复刻（公平协议）+ 指标体系本身的缺陷
+- 用 manual.md §8 三张表指标（性能/偏差/t检验/Cohen's d）在公平协议下对比 GA / v1 / canon2m / 暴力递归真值（`AI_algorithm/tool/compare_en_metrics.py`，n=2000）：
 
 | 指标 | v1 | canon2m | 真值 |
 |---|---|---|---|
@@ -234,8 +234,8 @@
 | Cohen's d | **0.18(极小)** | 0.70(中) | — |
 | 全排列达最优占比 | 0.210 | **0.553** | — |
 
-- **核心发现：EN.md §8 指标体系会误导。** 单看 Table1-3，v1 是赢家（MSE 9.3、偏差 0.55、Cohen's d 极小，与 EN.md 原文结论一致）；canon2m 反而显得差（MSE 263）。但 v1 的 0.55 偏差是假象——它对"生成器习惯的 B 排列"给高分策略，换排列只有 21% 命中最优（§4 假泛化）。
-- **EN.md §8 只测"单次得分好不好"，看不到排列敏感性。** 必须补 Table4（置换不变性）才有意义：canon2m 全排列达最优 0.553，是 v1(0.210) 的 2.6 倍。canon2m 的价值在 Table4，不在 Table1-3。
+- **核心发现：manual.md §8 指标体系会误导。** 单看 Table1-3，v1 是赢家（MSE 9.3、偏差 0.55、Cohen's d 极小，与 manual.md 原文结论一致）；canon2m 反而显得差（MSE 263）。但 v1 的 0.55 偏差是假象——它对"生成器习惯的 B 排列"给高分策略，换排列只有 21% 命中最优（§4 假泛化）。
+- **manual.md §8 只测"单次得分好不好"，看不到排列敏感性。** 必须补 Table4（置换不变性）才有意义：canon2m 全排列达最优 0.553，是 v1(0.210) 的 2.6 倍。canon2m 的价值在 Table4，不在 Table1-3。
 - **坑（已修）：** `compare_en_metrics.py` 多 transformer 同进程时，`canonicalize_inference` 全局开关会互相污染。修法：每个 predictor 的 predict 函数在调用前强制设回自己的配置。
 - **注：** v1（6维+future_score）与 canon2m（7维）在 future_score 清理、特征 7→6 维后评测失效，上述数字为清理前记录。待 poscls2m 重训后用 6 维新模型重跑。
 
@@ -261,7 +261,7 @@
 ### 6.12 发牌协议改为全随机 + 滤 0 分（2026-08-22）
 
 **问题：** `deal_cards_tool` 强制 B[0]∈A（L136-139），本意"保证有得分机会"，但：
-1. 与 EN.md §78-86 规则描述（全随机发牌）不符。
+1. 与 manual.md §78-86 规则描述（全随机发牌）不符。
 2. 系统性低估 B 内部重复但与 A 无交集的高价值样本（§6.11：两张同值牌可消掉整个 A，B=[5,5,9] 实测 42 分）——旧分布下这类只 4.27%，全随机下应占 ~17%。
 3. 蒙特卡洛（§470）的分支因子估计因此偏低（受限分布匹配多→A 短→分支少）。
 
@@ -274,7 +274,7 @@
 - `Get_trainingset.py` → 重写：全随机 + 滤 max_score==0 + jsonl 输出 + --n/--out 参数。
 - 评测脚本全部加 0 分过滤（与训练协议一致）：`two_model_comparing.run_evaluation`、`evaluate_permutation.score_accuracy/permutation_invariance`、`perm_consistency.measure_consistency`、`compare_en_metrics.run` + Table4。
 
-**EN.md 修正：**
+**manual.md 修正：**
 - §470 蒙特卡洛：开头正文写明"为什么用全随机"（测真实游戏分布）；数据全换全随机（E[A1]=5.6241、E[A2]=5.2544，三种子各 200万次稳定到三位小数）；分支因子 211.5→290.1；删注解式补丁。
 - §217-388 mean-field 分析：末尾加"适用域声明"——E[d]=(m+5)/3 是条件期望（给定匹配）；p/O(n^{3/2}) 是大 M 渐近（假设 p>0）；15.95% 平凡 0 分手不在适用域、被训练滤掉。
 - §443 静态上界：加澄清"此上界与发牌分布无关，是忽略匹配时所有 (A,B) 组合的理论上限"。
@@ -357,7 +357,7 @@
 - `Trans.py`：删 GA import / hybrid 函数，新增纯 `Transformer_predict_batch`；future_score 死列移除（7→6 维，A 行去 `intersection_size/num_a`，B 行去 `future_score_ratio`）；`use_future_score` 全局开关删除。
 - `server.py`：纯 transformer 推理（指向 canon2m + v2 架构 + canonicalize，待 poscls2m 重训后更新）。
 - 评测脚本：删 GA 对比、`--future-score` 开关、`--dim` 默认 7→6。
-- 文档：EN.md 删 GA 段落（§2/§3/§7-14 集成/§15/PartIII），README/.gitignore 同步。
+- 文档：manual.md 删 GA 段落（§2/§3/§7-14 集成/§15/PartIII），README/.gitignore 同步。
 
 **代价：** canon2m/poscls01（7维）评测失效，v1/tie2m（依赖 future_score）评测失效。待 poscls2m（6维）重训后恢复评测能力。
 
@@ -379,7 +379,7 @@
 5. **特征层三次修复无效**（nofs/id7）；**TTA 平均 logits 崩盘**（0.007）；**投票可到 0.77~0.81 但只是工程兜底**；**共享位置编码仅微弱改善（0.21）**。
 6. **方案 B（set-pool）结构性排列不变（一致率 0.78~0.82）但质量 0.28**；位置独立↔质量、共享↔排列不变是强 trade-off。
 7. **方向 C（canonicalize）是 Section 15 置换不变性问题的答案**：2M·100ep（exp_canon2m）历史最佳——tie-aware 0.588（超 tie2m 0.563）、置换不变性 0.543、输出一致率 0.880，两项判定标准同时达标。消除 §6.1 病根（future_score 书写顺序依赖）而非牺牲表达力，绕开 §6.6 trade-off。推理零成本（排 3 个数），严格优于 vote 兜底（6×成本、~0.78）。详见 §6.8/§6.9。
-8. **EN.md §8 指标体系本身有缺陷**（§6.10）：只测单次得分质量，看不到排列敏感性。v1 在 §8 指标下最优（MSE 9.3、Cohen's d 0.18）但那是 §4 假泛化；canon2m 的价值在置换不变性（Table4），§8 指标反而显示它"差"。公平协议对比须补 Table4。
+8. **manual.md §8 指标体系本身有缺陷**（§6.10）：只测单次得分质量，看不到排列敏感性。v1 在 §8 指标下最优（MSE 9.3、Cohen's d 0.18）但那是 §4 假泛化；canon2m 的价值在置换不变性（Table4），§8 指标反而显示它"差"。公平协议对比须补 Table4。
 
 ### 未解决的置换不变性候选方向（剩余优先级）
 1. **输入规范化 canonicalize（当前主攻）**：训练+推理都把 B 确定性升序（argsort），输出 unsort 回原索引。任意 B 排列→同一升序输入→同一输出，结构性置换不变；保留原架构全部表达力（无 setpool 的 1.68 loss 天花板）；推理零成本（排 3 个数），严格优于 vote 兜底。**测试验证（套在 tie2m 上，未训练）**：logits 层结构性 1.0（升序输入跨排列输出 0/39 不一致），moves 层一致率 0.29→0.87（受 tie2m logits 并列 + 重复 B 拖累，详见 §6.7）。待从头训练验证。
@@ -394,11 +394,11 @@
 - [x] 实现 canonicalize（训练侧 prepare_data + 推理侧 predict + 评测脚本 --canonicalize）。
 - [x] 跑 canonicalize 30万·15ep（exp_canon01）：达标（tie-aware 0.556、一致率 0.925）。详见 §6.8。
 - [x] 上 2M 全量（exp_canon2m）：达标且历史最佳（tie-aware 0.588、置换不变性 0.543、一致率 0.880）。详见 §6.9。
-- [x] EN.md §8 公平协议复刻 + Table4 置换不变性（compare_en_metrics.py）。详见 §6.10。
+- [x] manual.md §8 公平协议复刻 + Table4 置换不变性（compare_en_metrics.py）。详见 §6.10。
 - [x] **pos 头优化**：pos 分类头（exp_poscls01，30万）大成功——pos 错误 40.3%→20.0%、tie-aware 0.54→0.73，诊断（取整落空是解码缺陷）成立。详见 §6.13。待上 2M 全量。
 - [x] **发牌协议改全随机+滤0分**（§6.12）：代码已改完，待跑 2M 新数据 + 重训。
 - [x] **GA 与 future_score 全仓库移除**（§6.14）：代码 + 文档清理完成，特征 7→6 维。
-- [x] **文档结构重构 EN.md**（§8.1）：padding ablation 删、§12 搬到§2、可视化删、特征列6维、C4 SVG、章节合并重编号。Table 1-5 + §6/§7 数字已填并经 shipped checkpoint 验证（见 §6.15 勘误）。
+- [x] **文档结构重构 manual.md**（§8.1）：padding ablation 删、§12 搬到§2、可视化删、特征列6维、C4 SVG、章节合并重编号。Table 1-5 + §6/§7 数字已填并经 shipped checkpoint 验证（见 §6.15 勘误）。
 - [x] 评测脚本 --dim 默认已改 6；旧模型（v1/canon2m）评测失效（future_score/7维），poscls2m 已重训替代。
 - [x] **poscls2m 训练完成**（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 向量化 9.5×）：shipped checkpoint 验证后 tie-aware ~0.845、置换不变性 0.823、order 0.0%、pos ~15.4%。server.py MODEL_PATH 已指向 exp_poscls2m.pth。
 - [x] **harness bug 修复**（§6.15 勘误）：compare_en_metrics seeding 无效（未 seed random）、two_model_comparing tie-aware 分母含被滤平凡手。修后 reproducible（seed=42, n=2000）。
@@ -417,10 +417,10 @@
 
 ---
 
-## 8. 文档决策：GA 移除与 EN.md 重构（2026-08-22）
+## 8. 文档决策：GA 移除与 manual.md 重构（2026-08-22）
 
 ### 背景
-- EN.md 是一年前写的，§3 以下数据基于旧的有偏生成器 + 3050 显卡，不可信。
+- manual.md 是一年前写的，§3 以下数据基于旧的有偏生成器 + 3050 显卡，不可信。
 - GA 在 5060 上重训过，2维全随机后平均 41.74 / tie-aware 0.013，比 canon2m 差一大截。
 - 病根已定位（§6.1 future_score 书写顺序依赖）并用 canonicalize 解决（§6.9）。
 
@@ -431,12 +431,12 @@
 3. **future_score 是 GA 的剪枝启发式**，已渗透成 transformer 死列且有死代码盲区。GA 删后 future_score 无存在理由，两侧一起清理。
 4. **叙事不需要 GA 活跃代码**：surrogate modeling 动机由"穷举不可行→递归→transformer 替代"支撑，future_score 因果线由实验笔记记录（§6.1/§6.11/§6.14），不需要 GA.py 作为物证。
 
-### EN.md 重构方向
+### manual.md 重构方向
 - **§8 旧三表**（3050+有偏生成器）→ 换 compare_en_metrics 公平协议四表（含 Table4 置换不变性）。
 - **置换/泛化旧补丁讨论** → 换 canonicalize 结果（§6.7-6.10）。
 - **GA 段落**（§2 实现、§3 future_score、§7-14 对比/集成、§15、PartIII）→ 全删，文档收敛为单 transformer 叙事。
 
-### §8.1 EN.md 结构重构（2026-08-22，已完成）
+### §8.1 manual.md 结构重构（2026-08-22，已完成）
 GA 段落删除之外，本轮进一步把 Part II 收敛为"单 transformer 叙事 + 公平协议待填表"，删除所有过时调查叙事与孤儿图：
 
 - **padding/skipping ablation 删除**：§5 标题改"Dataset Preprocessing"，删 train/compare 过渡 + GA 残留（"generate training sets for both Genetic Algorithm and Transformer"）+ §11 整节（Skip vs Pad 三表 + Figure 3）。前半（L709）6 行 trade-off 指针换成一句"选 padding 的理由"——保留那 10% 部分得分样本的前两步信号（旧"padding 引入0分识别"在 §6.12 filter max_score==0 流水线下已不成立）。
@@ -450,11 +450,11 @@ GA 段落删除之外，本轮进一步把 Part II 收敛为"单 transformer 叙
 **剩余待 poscls2m 完成后填**：Table 1–5 数字（_pending_）；§6 综合分析 + §7 结论里引用旧 v1 数字的段落（58.71/MSE 14.24/Cohen's d -0.189 等）待公平协议新表替换。
 
 ### 指标体系教训（§6.10 延伸，保留）
-EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何模型对比必须补 Table4，否则结论会错。**
+manual.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何模型对比必须补 Table4，否则结论会错。**
 
 ### §8.2 mean-field 复杂度证伪 + 正确分析（2026-08-22）
 
-**发现：EN.md 原先声称带 memo 的递归搜索成本是 Θ(n^{3/2})（mean-field 外推）。实测推翻之。**
+**发现：manual.md 原先声称带 memo 的递归搜索成本是 Θ(n^{3/2})（mean-field 外推）。实测推翻之。**
 
 实测（`AI_algorithm/tool/measure_dp_states.py`，固定 |A|=6，变 |B|，各 20 手随机手牌，量 `recursive_StrategyAndScore` 的 `len(cache)` = distinct 状态数）：
 
@@ -471,7 +471,7 @@ EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到�
 
 **mean-field 错因**：它用 A 的*长度* M≈√n 估单步分支 × n 步 → n^{3/2}。但带 memo 的总状态数由*可达 A 列表数*决定，不是 A 长度——长度管单步分支，**内容多样性**（多少 distinct A 可达）管总状态数，那是被漏掉的指数因子。
 
-**正确分析**（已写入 EN.md §Search Cost）：cache key `(tuple(A), sorted(B_remaining))` 两维都指数——
+**正确分析**（已写入 manual.md §Search Cost）：cache key `(tuple(A), sorted(B_remaining))` 两维都指数——
 - B_remaining 维：B 的子多重集，≤ 2^|B|
 - A 维：A 始终 distinct（匹配成对移除同值、无匹配插入不在 A 中的值，已验证 `simulate_insertion_tool`），元素取自 V=A₀∪B（≤6+|B| 值），可达 A 列表数是 |V| 的组合 → 指数
 - 乘积 → 总状态指数；~7^|B| 是经验底数，精确值依赖值域重叠，不强行闭式

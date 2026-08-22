@@ -11,7 +11,7 @@ Two approaches are implemented: a **Transformer** surrogate (current focus) and 
 **brute-force / memoized recursive search** as the exact baseline that generates
 training truth.
 
-**Full technical manual: [`docs/EN.md`](docs/EN.md)** — problem rules, complexity
+**Full technical manual: [`docs/manual.md`](docs/manual.md)** — problem rules, complexity
 analysis (NP-completeness, exponential search cost), the Transformer model design
 (canonicalization for permutation invariance, tie-aware training, position
 classification head), and its experimental evaluation.
@@ -24,7 +24,7 @@ classification head), and its experimental evaluation.
 | `AI_algorithm/brute_force.py` / `tree.py` | Exact search baselines (recursive enumeration, memoized) |
 | `AI_algorithm/tool/tool.py` | Shared core: insertion simulation, feature engineering, dealing |
 | `AI_algorithm/tool/two_model_comparing.py` | Fair evaluation harness (uniform fresh hands + brute-force truth, tie-aware accuracy, order/position failure decomposition) |
-| `AI_algorithm/tool/compare_en_metrics.py` | EN.md fair-protocol metrics + Table 4 permutation invariance |
+| `AI_algorithm/tool/compare_en_metrics.py` | manual.md fair-protocol metrics + Table 4 permutation invariance |
 | `AI_algorithm/tool/violin_plot.py` | Score-distribution violin plot (Ground Truth vs Transformer) |
 | `AI_algorithm/tool/measure_dp_states.py` | State-count measurement vs |B| for the §Search Cost analysis |
 | `AI_algorithm/tool/small_exp.py` | Small-scale direction-validation experiments |
@@ -36,7 +36,7 @@ classification head), and its experimental evaluation.
 | `trained/` | Trained models (only selected model files are tracked) |
 | `run_train_transformer.py` | Training entry point for the Transformer |
 | `unity_client/` | Unity demo client integration scripts + protocol README (full Unity project not redistributed) |
-| `docs/` | Technical manual (`EN.md`), C4 architecture SVGs, demo screenshots |
+| `docs/` | Technical manual (`manual.md`), C4 architecture SVGs, demo screenshots |
 
 ## Training
 
