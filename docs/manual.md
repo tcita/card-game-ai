@@ -7,7 +7,7 @@
 
 From an engineering perspective, I designed and implemented a turn-based *P v E* card game using the Unity engine. The game features simple rules yet requires both luck and strategic decision-making. The computer opponent’s strategy is powered by a locally deployed server running a trained Transformer model.
 
-Theoretically, I abstracted the game mechanics into a subsequence selection and score maximization problem governed by specific rules. Through in-depth analysis, I found that the decision space grows combinatorically with the number of moves. At the chosen scale (|A|=6, |B|=3), memoized exhaustive search is in fact cheap (~1 ms, ~250 distinct states) — but only because |B| is small; the state count is **exponential in |B|** (~7^|B|, see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. Rather, the work is a small, self-contained **feasibility study of surrogate modeling**: using a special case where ground truth is cheap and exact to ask whether a learned model can replace the search, and to develop the surrounding workflow (truth generation, tie-aware training, fair-protocol evaluation). As a byproduct of the complexity analysis, I proved that the exact-score decision variant of the problem (whether a strategy can achieve a total score exactly equal to a given value K) is NP-complete, by reducing the Subset Sum problem to it; the complexity class of the optimization problem itself remains an open question.
+Theoretically, I abstracted the game mechanics into a subsequence selection and score maximization problem governed by specific rules. Through in-depth analysis, I found that the decision space grows combinatorically with the number of moves. At the chosen scale (|A|=6, |B|=3), memoized exhaustive search is in fact cheap (~1 ms, ~250 distinct states) — but only because |B| is small; the state count is **exponential in |B|** (see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. Rather, the work is a small, self-contained **feasibility study of surrogate modeling**: using a special case where ground truth is cheap and exact to ask whether a learned model can replace the search, and to develop the surrounding workflow (truth generation, tie-aware training, fair-protocol evaluation). As a byproduct of the complexity analysis, I proved that the exact-score decision variant of the problem (whether a strategy can achieve a total score exactly equal to a given value K) is NP-complete, by reducing the Subset Sum problem to it; the complexity class of the optimization problem itself remains an open question.
 
 The combinatorial explosion lives in the decision paths, which memoization collapses via overlapping subproblems — but that collapse relies on cache hits that degrade as A's content diversifies with larger |B|. The cost is exponential in |B|, so the crossover where exact search becomes painful is reached within a few extra cards; the surrogate is meant to probe that regime.
 
@@ -15,23 +15,21 @@ This document is not a formal academic paper, nor does it claim to present rigor
 
 ## Project Highlights
 
+- **Design, Implementation, and Analysis of a Surrogate Model** — the central focus of this work: a feasibility study of whether a learned Transformer can replace a memoized exhaustive search, developed end-to-end (truth generation, tie-aware training, fair-protocol evaluation) at a scale where ground truth is affordable.
+
 - **Abstraction and Implementation of Problem Modeling**
 
-- **Rigorous Algorithmic Analysis**
+- **Algorithmic Analysis** — including a *rigorous* NP-completeness proof (Karp reduction from Subset Sum, for the exact-score decision variant only) and an *empirical* characterization of the search cost as exponential in |B|. The rigor is confined to the proof; the cost bound is measured, not closed-form.
 
-- **Proof of NP-Completeness for the Exact-Score Decision Variant of a Custom-Designed Problem, with Discussion of Its Scope**
+- **Proof of NP-Completeness for the Exact-Score Decision Variant, with Discussion of Its Scope** — explicitly scoped: the result applies to the "score = K" variant only; the complexity class of the optimization problem and its "score ≥ K" decision version is stated as an open question, not silently inherited.
 
-- **Comprehensive AI Model Evaluation Framework**
+- **Comprehensive AI Model Evaluation Framework** — fair protocol, tie-aware score equality (not label matching), permutation-invariance table, bias analysis, and paired t-test with Cohen's d.
 
-- **Design, Implementation, and Analysis of a Surrogate Model, including Discussions on Generalization and Robustness**
+- **End-to-End System Design and Implementation** — Python/Flask model server, Unity client integration (HTTP protocol fully specified), live gameplay demonstration, with batched Transformer inference as one supporting component.
 
-- **Batch Processing Optimizations for Transformer Inference**
+- **Custom Development and Extension of a Relatively Complex Game Framework** (Unity)
 
-- **Custom Development and Extension of a Relatively Complex Game Framework**
-
-- **End-to-End System Design and Implementation**
-
-- **Discussion of a Tree-Based Representation Well-Suited for Expressing Combinatorial Problems (Appendix)**
+- **An Appendix on a Combinatorial Tree Structure** — a tangent on a tree that generates combinations and yields the hockey-stick identity; noted as distinct from the main insertion-scoring problem and not used by the surrogate method.
 
 >  Note: The specific implementation of the code is available in the [source code of this project](https://github.com/tcita/card-game-ai.git). The dataset itself is not uploaded, but the code used to generate the dataset is included.  
 
@@ -40,24 +38,29 @@ This document is not a formal academic paper, nor does it claim to present rigor
 This document is divided into four main sections:
 
 ### 1. Game Rules and Algorithmic Analysis  
-This section provides a detailed description of the game rules and their programmatic implementation, including:  
-- **Game Rules**  
-- **Algorithmic Analysis**  
-- **Proof of NP-Completeness for the Exact-Score Decision Variant**  
-- **Discussion on Algorithmic Optimizations and the Proposal of an AI Surrogate Model**
+This section describes the game rules, their programmatic implementation, and the complexity analysis of the resulting problem, including:  
+- **Game Rules and Gameplay Example**  
+- **Exhaustive Recursive Algorithm Analysis**  
+- **Match Dynamics: Negative Feedback**  
+- **Search Cost: Exponential in |B|**  
+- **Research on a Specific Instance of the Original Problem** — containing the **NP-Completeness Proof for the Exact-Score Decision Variant** and the **Discussion on Algorithm Optimization / Proposal of an AI Surrogate Model**
 
 ### 2. AI Technical Details  
-This section delves into the inner workings of the AI system used in the game and its core implementation, covering:  
-- **AI Model Implementation**  
-- **Model Training**  
-- **Dataset Preprocessing**  
-- **Model Evaluation**
+This section covers the surrogate model’s design, training, and evaluation:  
+- **Software and Hardware Specifications**  
+- **Model Selection**  
+- **Training Data Acquisition and Preprocessing**  
+- **Implementation of the Transformer Model Algorithm** (incl. feature engineering, canonicalization, and training)  
+- **Evaluation Process Introduction**  
+- **Dataset Preprocessing** (evaluation-side padding/deduplication)  
+- **Evaluation Results**  
+- **Overall Conclusion**
 
-### 3. Server Deployment and Game Architecture  
-This section presents the Unity client architecture and live gameplay demonstration, including:  
-- **AI Model Server Setup**  
-- **Client-Side Game Architecture**  
-- **Live Gameplay Demonstration**
+### 3. Server Development and Game Architecture  
+This section presents the AI model server, the Unity client architecture, and a live gameplay demonstration:  
+- **Running the Server**  
+- **Unity Frontend Architecture** (incl. C4 model diagrams and design patterns)  
+- **Game Demo Demonstration**
 
 ### 4. Appendix, Author’s Self-Reflection (Q&A), and Other Supplementary Materials
 
@@ -224,7 +227,7 @@ The cache key is `(tuple(A), tuple(sorted(B_remaining)))` — a state is determi
 
 - **A (the current list).** A is always a **distinct** sequence: a match removes a matched pair (both copies of the value) along with the span between them, so it cannot leave duplicates; a non-match inserts a value not already in A. Its elements are drawn from $V = A_0 \cup B$'s distinct values, with $|V| \le 6 + d \le 6 + |B|$. At each step the choice of (which B value, which insertion position) rewrites A into a *different* distinct sequence — same length or not — and each distinct A is a separate cache key. The number of reachable A-lists is therefore combinatorial in $|V|$, hence in $|B|$.
 
-The total state count is the product of these two factors, both exponential in $|B|$, so the whole is exponential. The measurement below ($\approx 7^{|B|}$) is the empirical characterization of that product; the exact base depends on value-overlap and match density and is not worth fitting to a closed form.
+The total state count is the product of these two factors, both exponential in $|B|$, so the whole is exponential. The measurement below characterizes the empirical magnitude of that product. The per-card multiplier is not a fixed base: with $K=13$ the value alphabet is small, so as $|B|$ grows a larger share of B cards collide with existing values (B-internal repeats or hits on A₀) rather than introducing fresh values, which slows the growth of $|V|$ and lets the per-card ratio fall off toward larger $|B|$. The exact base depends on this value-overlap and on match density, and is not worth fitting to a closed form.
 
 Empirical measurement (`measure_dp_states.py`, |A|=6 fixed, |B| varied, 20 fresh random hands each, memoized `recursive_StrategyAndScore`, cache size = distinct states visited). **The game rules fix |B|=3; the |B|>3 rows are a controlled extrapolation** — same matching rules, same K=13, same A-distinct invariant, but hypothetically dealing more B cards. They quantify *why* a surrogate is worth studying (the cost grows off-scale), not anything the game itself encounters:
 
@@ -237,7 +240,7 @@ Empirical measurement (`measure_dp_states.py`, |A|=6 fixed, |B| varied, 20 fresh
 | 5 | 11 | 12,600 | 93 ms | 7.2× |
 | 6 | 12 | 46,646 | 524 ms | 3.7× |
 
-The state count grows **exponentially in |B|** (roughly $7^{|B|}$; the last ratio dips from sample variance at large |B|, but the trend is clear). At $|B|=3$ this is still small (~250 states, ~1 ms) only because the base has not yet compounded; by $|B|=6$ it is ~47k states and ~0.5 s, and each further card multiplies the cost several-fold.
+The state count grows **exponentially in |B|** — each extra card multiplies the cost several-fold across this range. The per-card ratio is not constant: it varies hand-to-hand (the distribution is heavy-tailed, and 20 samples underrepresent the mean) and falls off toward larger $|B|$, partly because the $K=13$ alphabet saturates (above) and partly from that sample variance. At $|B|=3$ this is still small (~250 states, ~1 ms) only because the base has not yet compounded; by $|B|=6$ it is ~47k states and ~0.5 s.
 
 ### Decomposing the state count: B-axis vs A-axis
 
@@ -250,7 +253,7 @@ The two factors above can be separated empirically. The decomposer (`measure_dp_
 | 4 | 1,412 | 14.5 | 97.4 | 6.7 |
 | 5 | 11,867 | 28.2 | 420.8 | 14.9 |
 
-The B-axis (sub-multiset count) grows mildly — roughly $2^{|B|}$, as the closed form predicts. The A-axis (reachable A-lists per sub-multiset) grows far faster — ~7× per extra B card — and the A/B ratio climbs steadily. **Content diversity, not the B-multiset count, is the dominant exponential driver** — which is exactly what the mean-field length-only argument missed: it bounded the B-axis and the single-step branching, but the reachable-A-lists factor is the one that explodes.
+The B-axis (sub-multiset count) grows mildly — roughly $2^{|B|}$, as the closed form predicts. The A-axis (reachable A-lists per sub-multiset) grows far faster than the B-axis — several-fold per extra B card — and the A/B ratio climbs steadily. **Content diversity, not the B-multiset count, is the dominant exponential driver** — which is exactly what the mean-field length-only argument missed: it bounded the B-axis and the single-step branching, but the reachable-A-lists factor is the one that explodes.
 
 At |B|=3 (the game's fixed scale), the ~250 states break down by how many B cards remain:
 
@@ -316,7 +319,7 @@ The game admits $\binom{9}{3} \cdot P(13,6) \cdot 13^3 \approx 2.3 \times 10^{11
 
 ### Memoization
 
-The exhaustive recursive search (`Recursive_StrategyAndScore`) memoizes on the key `(tuple(A), tuple(sorted(B_remaining)))`, collapsing many insertion orders that converge to the same state into a single computation. Memoization is the top-down implementation of dynamic programming — it caches each computed state on demand and reuses it on the next encounter. Experimental validation (10⁴ random instances) shows the score distribution and returned optimal strategies are **identical** to the non-memoized version, while the visited-state count drops to ~250 per hand at (6,3). The gain grows with |B| — but, as measured in §Search Cost, the *state count itself* grows exponentially (~7^|B|), so memoization delays the combinatorial explosion, it does not defeat it.
+The exhaustive recursive search (`Recursive_StrategyAndScore`) memoizes on the key `(tuple(A), tuple(sorted(B_remaining)))`, collapsing many insertion orders that converge to the same state into a single computation. Memoization is the top-down implementation of dynamic programming — it caches each computed state on demand and reuses it on the next encounter. Experimental validation (10⁴ random instances) shows the score distribution and returned optimal strategies are **identical** to the non-memoized version, while the visited-state count drops to ~250 per hand at (6,3). The gain grows with |B| — but, as measured in §Search Cost, the *state count itself* grows exponentially, so memoization delays the combinatorial explosion, it does not defeat it.
 
 **Why not bottom-up (tabulation).** The state is a concrete list `A` with B's remaining cards; its space is huge and lacks a natural enumeration order, so a full bottom-up pass would fill an astronomically large table — most of it corresponding to states no real input reaches. The recursive search adopts the top-down direction instead, exploring only reachable states and paying nothing for the unreachable ones.
 
@@ -381,7 +384,7 @@ The exact-score decision variant `CARD_GAME_DEC_EQ` is NP-complete, which alread
 ### Discussion on Algorithm Optimization / Proposal of Surrogate Modeling
 
 **Top-Down: Memoization:**
-The combinatorial explosion of the decision space leads to an extremely large search space: a hand's decision tree branches on both *which B card to play* and *where to insert it*, and each match rewrites A, so the number of distinct decision paths (before memoization) is large. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B_remaining)))`, which collapses many insertion orders that converge to the same state. Memoization is the top-down implementation of dynamic programming—it caches each computed state on demand and reuses it the next time the same state is reached. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the visited-state count drops to ~250 per hand at (6,3). The gain grows with |B| — but, as measured in §Search Cost, the *state count itself* grows exponentially (~7^|B|), so memoization delays but does not defeat the combinatorial explosion.
+The combinatorial explosion of the decision space leads to an extremely large search space: a hand's decision tree branches on both *which B card to play* and *where to insert it*, and each match rewrites A, so the number of distinct decision paths (before memoization) is large. However, this does **not** imply that caching is ineffective: the number of decision paths and the number of distinct search states are two different quantities. The recursive search is therefore memoized on the key `(tuple(A), tuple(sorted(B_remaining)))`, which collapses many insertion orders that converge to the same state. Memoization is the top-down implementation of dynamic programming—it caches each computed state on demand and reuses it the next time the same state is reached. Experimental validation (10⁴ random instances) shows the score distribution and the returned optimal strategies are **identical** to the non-memoized version, while the visited-state count drops to ~250 per hand at (6,3). The gain grows with |B| — but, as measured in §Search Cost, the *state count itself* grows exponentially, so memoization delays but does not defeat the combinatorial explosion.
 
 **Why Not Bottom-Up: Tabulation:**
 The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is applicable. The question is only which implementation direction. An explicit bottom-up DP table (tabulation) is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table—most of it corresponding to states no real input ever reaches. The recursive search therefore adopts the top-down direction instead, which explores only the reachable states and pays nothing for the unreachable ones.
@@ -679,9 +682,7 @@ Code implementation can be found at: [source code](https://github.com/tcita/card
 
 
 
-## Unity Project Architecture
-
-### Running the Server
+## Running the Server
 
 The server is a Flask app served by Waitress on port 5000. It loads the trained Transformer once at startup and answers move-prediction requests over HTTP. To run it (CPU-only PyTorch, a virtual environment is sufficient — no containerization needed):
 
@@ -692,7 +693,7 @@ python -m AI_algorithm.server     # listens on http://0.0.0.0:5000
 
 The Unity client connects to `http://localhost:5000/predict` and sends the current hand (A, B); the server returns the predicted move.
 
-### Unity Frontend Architecture
+## Unity Frontend Architecture
 
 Unity's programming paradigm differs significantly from general software development. Unity's C# script code is deeply coupled with Unity's own components. To fully understand the functionality of a piece of code, one must first have a certain understanding of the Unity engine itself.
 
@@ -748,7 +749,7 @@ For example:
 - Whether it is the player's hand card (the player cannot move the computer's hand cards)
 - Whether it is in the discard pile (cards in the discard pile cannot be operated on anymore)
 
-### Game Demo Demonstration
+## Game Demo Demonstration
 
 Start the server (`.venv/Scripts/python.exe -m AI_algorithm.server`), then run the Unity client.
 
@@ -834,7 +835,7 @@ This is the hockey-stick identity (can be proven by continuously recursively exp
 
 **Q: Since the special case discussed in this paper can be completely solved by exhaustive search, why use AI?**
 
-**A:** At this scale, memoized exhaustive search is in fact cheap — the recursive search visits ~249 states per hand, runs in ~1 ms. But it is cheap only because |B| is small: the state count is **exponential in |B|** (~7^|B|, see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. The work is a **feasibility study of surrogate modeling** — taking a small special case where ground truth is cheap and exact, and asking whether a learned model can replace the search. It does not claim to have produced something broadly useful; it is a small, self-contained test of one workflow.
+**A:** At this scale, memoized exhaustive search is in fact cheap — the recursive search visits ~249 states per hand, runs in ~1 ms. But it is cheap only because |B| is small: the state count is **exponential in |B|** (see §Search Cost). So this is not a performance optimization: at (|A|=6, |B|=3) you simply do not need the AI. The work is a **feasibility study of surrogate modeling** — taking a small special case where ground truth is cheap and exact, and asking whether a learned model can replace the search. It does not claim to have produced something broadly useful; it is a small, self-contained test of one workflow.
 
 **Q: Why is the scale of the special case so small?**
 
@@ -842,7 +843,7 @@ This is the hockey-stick identity (can be proven by continuously recursively exp
 
 **Q: What directions are there for further research?**
 
-**A:** This is a small first step and the ceiling is unknown. Everything here is supervised, bounded by training sets from exhaustive search and by hand-defined features. The surrogate reaches ~0.85 tie-aware accuracy at |B|=3, where exact truth is cheap (~1 ms); the hard regime is where truth stops being cheap (the state count grows ~7^|B|, §Search Cost). Scaling into that regime would likely need reinforcement learning (self-play / planning without an exact teacher) rather than more of the same supervised recipe, which is bounded by what the exact search can label.
+**A:** This is a small first step and the ceiling is unknown. Everything here is supervised, bounded by training sets from exhaustive search and by hand-defined features. The surrogate reaches ~0.85 tie-aware accuracy at |B|=3, where exact truth is cheap (~1 ms); the hard regime is where truth stops being cheap (the state count grows exponentially, §Search Cost). Scaling into that regime would likely need reinforcement learning (self-play / planning without an exact teacher) rather than more of the same supervised recipe, which is bounded by what the exact search can label.
 
 The Unity client is a demo frontend only; the full project is not redistributed because it depends on third-party asset packs whose licenses forbid it, and a clone without those assets would be unrunnable. The client-side integration scripts (`Server_Manager.cs` for the HTTP protocol, `AI_turn.cs` for mapping the predicted move onto cards) are provided under `unity_client/` in this repo. The communication protocol is fully specified — `POST /predict` with `{A, B}` → `{success, predicted_move}` (see `unity_client/README.md`) — so any HTTP client can drive the server; Unity is not required.
 
