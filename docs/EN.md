@@ -730,111 +730,17 @@ Initially, I attempted a more streamlined implementation of this Transformer tra
 
 > *: Graceful shutdown proved especially helpful during the initial exploration phase for roughly estimating the training parameter ranges. For instance, once the loss became sufficiently small, I could manually stop training—continuing would not only waste time but also risk gradient explosion. At that point, obtaining a reasonably good temporary model allowed further analysis to infer better parameter ranges. Although once the optimal training parameters were largely determined, manual interruption became unnecessary and graceful shutdown lost its utility.*
 
-### Explanation of Key Functions
+### Key Functions
 
-[source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Trans.py)
+Source: [`AI_algorithm/Trans.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Trans.py).
 
-#### Data Preparation and Feature Engineering
+The model and its data pipeline are conventional; only the design choices specific to this task are called out below.
 
-```python
-prepare_data_transformer(sample, num_a=6, num_b=3)
-```
-- **Purpose**: Handles data preprocessing and feature engineering.
-- **Feature Engineering**: For each element in sequences **A** and **B**, six static features are created (per-element statistics).
-- After feature augmentation, the engineered `input_sequence` and the derived labels `order_target`, `pos_target` (extracted from $best\_moves$) are packed together into the format required for model training and returned.
-- **Parameters**:
-  - `sample` (dict): A single data sample containing sequences **A**, **B**, and $best\_moves$.
-  - `num_a` (int): Length of sequence **A**.
-  - `num_b` (int): Length of sequence **B**.
-- **Returns**: `input_sequence` (shape $(9, 6)$) along with corresponding `order_target` and `pos_target` labels.
+**Two-head output.** `TransformerMovePredictor` produces two predictions per hand: the **order** in which to play the three B cards, and the **position** in A to insert each. The order head is a `CrossEntropyLoss` over the 3! play sequences; the position head is either an `MSELoss` over insertion indices (regression) or a 9-way classification head with an illegal-position mask (`pos_cls=True`, the current setting - regression was prone to rounding onto illegal integer positions).
 
----
+**Inference fast-path.** `Transformer_predict` short-circuits the trivially zero-score hands - when $A \cap B = \emptyset$ and **B** has no duplicates, no match can ever form, so any strategy scores 0 and a default move is returned without running the model. (Such hands are already filtered from training data; the guard exists for inference on raw deals.)
 
-```python
-class TransformerMovePredictor(nn.Module)
-```
-- A trained model is an instance of the `TransformerMovePredictor` class. Training updates the weights and biases of all neural network layers. The model uses two prediction heads to output:
-  1. The predicted insertion order of elements in **B**,
-  2. The predicted insertion positions in **A** for each element of **B**.
-
-- **Input (`src`)**:
-  - A tensor of shape $(batch\_size, 9, input\_dim)$.
-  - Sequence length is fixed at 9: the first 6 elements represent contextual information from **A**, and the last 3 represent target elements from **B**.
-  - $input\_dim$ denotes the feature dimensionality of each element.
-
-- **Output**:
-  - A tuple `(order_logits, pos_preds)`:
-    - `order_logits`: Tensor of shape $(batch\_size, 3, 3)$, used to predict the relative order among elements in **B**.
-    - `pos_preds`: Tensor of shape $(batch\_size, 3)$, used to predict the insertion position in **A** for each element of **B**.
-
----
-
-```python
-Transformer_predict(A, B, model, num_a=6, num_b=3)
-```
-- Performs prediction using a trained Transformer model (specifically for $|A|=6$, $|B|=3$).
-- Employs a heuristic check: if **A** and **B** are disjoint and **B** contains no duplicate elements, scoring is impossible. In such cases, prediction is skipped and a default move strategy is returned directly. (Note: such samples are already excluded during dataset generation, because their optimal strategies are shorter than 3 moves.)
-- Intuition: If $A \cap B = \emptyset$ and **B** has no duplicates, no matches can be formed. However, if **B** contains duplicates (e.g., $b_1 = b_2$), inserting the two copies at opposite ends of **A** can enclose the whole sequence in a single match, potentially achieving a maximum score of $\text{sum}(A) + \text{sum}(B)$.
-- **Duplicate-count asymmetry:** because a match removes *both* endpoints of the matched interval, an odd number of copies in **B** necessarily leaves one unmatchable. Concretely, when $A \cap B = \emptyset$: two copies of value $x$ (plus a third card $y$) can still reach the full $\text{sum}(A)+\text{sum}(B)$ by sandwiching $y$ between the two $x$'s so the bracket removes $[x, A, y, x]$; but three copies of $x$ can form only one pair, wasting the third, capping the score at $\text{sum}(A)+\text{sum}(B)-x$. This is a property of the matching rule itself (no special handling is applied); it only motivates the fast-path's exact "no duplicates" guard rather than a weaker check.
-
-- **Parameters**:
-  - `A` (numpy.ndarray): Array representing sequence **A**.
-  - `B` (numpy.ndarray): Array representing sequence **B**.
-  - `model` (nn.Module): Trained Transformer model.
-  - `num_a` (int): Length of sequence **A**.
-  - `num_b` (int): Length of sequence **B**.
-
-- **Returns**: List of best move strategies (each move is `[B_card_index, insertion_position]`).
-
----
-
-#### Positional Encoding in Transformer
-
-```python
-class PositionalEncoding(nn.Module)
-```
-- Adds positional encoding vectors (retrieved from a precomputed buffer) to the input token embeddings, then applies dropout. This injects crucial sequential order information into the model.
-- The positional encodings are **not learned parameters**; instead, they are generated using fixed sine and cosine functions.
-
-- **Args**:
-  - `d_model` (int): Dimensionality of the model (i.e., embedding dimension).
-  - `dropout` (float): Dropout probability (default: 0.1).
-  - `max_len` (int): Maximum supported sequence length (default: 20; the model is instantiated with `max_len = seq_len + 5 = 14`).
-
-- **Output**:
-    $(batch\_size, seq\_len, d\_model)$
-
-I have reflected on the rationale behind choosing fixed sine/cosine encodings rather than learned embeddings. My own understanding comes down to three points.
-
-**1. The rotation property is the real reason.**
-
-For each frequency pair, position $\text{pos}$ is encoded as $[\sin(\text{pos}\cdot\omega), \cos(\text{pos}\cdot\omega)]$. A shift by $k$ positions is nothing but a 2D rotation:
-
-$$
-\begin{bmatrix}
-\sin((\text{pos}+k)\omega) \\
-\cos((\text{pos}+k)\omega)
-\end{bmatrix}
-=
-\underbrace{
-\begin{bmatrix}
-\cos(k\omega) & \sin(k\omega) \\
--\sin(k\omega) & \cos(k\omega)
-\end{bmatrix}
-}_{\mathbf{R}(k\omega)^\top}
-\begin{bmatrix}
-\sin(\text{pos}\,\omega) \\
-\cos(\text{pos}\,\omega)
-\end{bmatrix}.
-$$
-
-Because rotations are orthogonal (they preserve dot products), the dot product between two positions' encodings can depend on the **relative offset** rather than the absolute indices — which is what makes relative-position reasoning learnable without extra parameters. A learned absolute table does not have this property. (Strictly speaking, this is a block-diagonal rotation with one $2\times 2$ block per frequency.)
-
-**2. Multi-scale frequencies.**
-
-Low-index frequencies oscillate fast and separate adjacent positions; high-index ones oscillate slowly and encode coarse global position. For a sequence of only 9 tokens this matters far less than in long sequences.
-
-
+**Duplicate-count asymmetry.** Because a match removes *both* endpoints of the matched interval, the number of duplicate copies in **B** matters asymmetrically. When $A \cap B = \emptyset$: two copies of value $x$ (plus a third card $y$) can still reach the full $\text{sum}(A)+\text{sum}(B)$ by sandwiching $y$ between the two $x$'s so the bracket removes $[x, A, y, x]$; but three copies of $x$ can form only one pair, wasting the third, capping the score at $\text{sum}(A)+\text{sum}(B)-x$. This is a property of the matching rule itself (no special handling is applied); it only motivates the fast-path's exact "no duplicates" guard rather than a weaker check.
 
 ### Feature Engineering 
 
@@ -894,85 +800,11 @@ The value-identity column ($b/13$) above is what makes this work with a *shared*
 
 ---
 
-### Main Training Function
+### Training
 
-```python
-train_model(train_data, epochs, batch_size, model_path,
-            num_a=6, num_b=3, warmup_epochs, lr_max, lr_min,
-            patience, min_delta)  # (Implementation details in code_path)
-```
+Training is driven by `train_model` in [`AI_algorithm/Trans.py`](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Trans.py): AdamW + linear warmup + cosine annealing, gradient clipping, early stopping on a patience window, and graceful Ctrl+C shutdown that checkpoints state. The total loss is the order cross-entropy plus the position loss (MSE or, with `pos_cls`, soft-target cross-entropy over the tied position set). Under canonicalization the loss has a higher unavoidable floor (~the log of the average tied-set size), so total loss is not the success metric - tie-aware score evaluation (§5) is.
 
-### Function Description:
-
-```
-Main control of the model training process.
-
-Initialization:
-    - Model: TransformerMovePredictor
-    - Optimizer: AdamW
-
-Loss Functions:
-    - order_criterion (nn.CrossEntropyLoss): Used for B sequence order prediction
-    - pos_criterion (nn.MSELoss): Used for B sequence element position prediction
-
-Learning Rate Strategy:
-    - lr_warmup: Linear warmup of learning rate at the beginning of training
-    - CosineAnnealingLR: After warmup, uses cosine annealing strategy to adjust learning rate
-
-Training Loop:
-    - Data shuffling and batching
-    - Calls prepare_data_transformer to process each batch of data
-    - Forward propagation, compute total loss (order loss + position loss)
-    - Backpropagation, gradient clipping, optimizer updates parameters
-
-Early Stopping:
-    If loss shows no significant improvement for consecutive epochs, 
-    training terminates early and saves the best model.
-
-Model Saving:
-    Upon training completion or interruption, saves model state dict to .pth file.
-
-signal_handler(...): 
-    Allows safe interruption of training via Ctrl+C and saves the model.
-```
-
----
-
-### Actual Call Parameters
-
-```python
-train_model(
-    train_data, 
-    epochs=100,           # Maximum training epochs
-    batch_size=2048,      # Batch size
-    model_path=".../transformer_move_predictor.pth",  # Model save path
-    num_a=6,              # Length of sequence A
-    num_b=3,              # Length of sequence B
-    warmup_epochs=5,      # Warmup epochs
-    lr_max=0.0005,        # Maximum learning rate
-    lr_min=0.0000001,     # Minimum learning rate
-    patience=2,           # Early stopping patience
-    min_delta=0.01        # Minimum improvement threshold
-)
-```
-
-**Note**: `patience=2` seems aggressive, but it has been tested and is an appropriate value.
-
----
-
-### Training Results
-
-According to my actual training results:
-
-- At **Epoch = 12**, **LR: 0.0000001**, training terminated due to early stopping
-  
-- **Average Loss $\approx$ 0.04**
-
----
-
-### Next Steps
-
-Now that we have completed the training of the **Transformer**, we will proceed to **evaluate its results against the exhaustive ground truth**.
+Current configuration: 2M samples, batch 2048, lr_max 3e-4, warmup 5, patience 12, d_model 512 / 6 layers / ff 2048, 6-dim features, canonicalize + pos_cls. Early stopping typically triggers around epoch 20.
 
 ## 3. Evaluation Process Introduction
 
