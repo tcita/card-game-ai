@@ -1197,45 +1197,28 @@ Then Docker is used to containerize the server. This packages it with its runtim
 
 ## Unity Project Architecture
 
-### Server Containerization and Usage
+### Server Containerization
 
-Unity was chosen as the tool for building the game client mainly because it is a game engine that provides convenience for game development, with relatively simple and easy-to-use functions that are also powerful enough.
+The server ships as a Docker image for portability. The `Dockerfile`,
+`requirements.txt`, and `.dockerignore` are committed in the repo root;
+the image builds a CPU-only PyTorch server (non-root user, port 5000).
 
-Unity Version Control (UVCS/Plastic SCM), specifically designed for Unity projects, was used as the version control tool.
-
-To facilitate image portability, the written server project was containerized using Docker and packaged as gameserver_v1.tar.
-
-**Step-by-step instructions:**
-
-After installing Docker Desktop on Windows:
-
-Complete the project's requirements.txt file
-
-Use `docker init` to create the Dockerfile and make necessary modifications, edit .dockerignore to ignore files not needed for the server project
-
-In the server project root directory on the Windows system:
-
-Build the image:
+**Build the image (development machine):**
 ```
 docker build -t gameserver:1.0 .
 ```
 
-Export the image:
+For air-gapped deployment (e.g. WSL2 without a registry), transfer the
+image as a tar:
 ```
-docker save -o ./gameserver_v1.tar gameserver:1.0
-```
-
-The method to start the server based on the packaged image is:
-
-1. Load the tar format image (only needs to be loaded once during initial deployment; generally no need to load again after the image is built)
-
-```
-docker load -i gameserver_v1.tar
+docker save -o gameserver_v1.tar gameserver:1.0   # export
+docker load -i gameserver_v1.tar                  # import on target
 ```
 
-2. Create and start the container based on the image
+**Run:**
 ```
-docker run -p 5000:5000 --name gameserver gameserver:1.0
+docker run -p 5000:5000 --name gameserver gameserver:1.0   # first start
+docker start gameserver                                    # subsequent
 ```
 
 ### Unity Frontend Architecture
