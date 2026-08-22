@@ -38,7 +38,7 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset, input_dim=7, pos_cls=False):
+def load_model(path, preset, input_dim=6, pos_cls=False):
     cfg = ARCH_PRESETS[preset]
     model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1,
                                      pos_cls=pos_cls, **cfg)
@@ -47,7 +47,7 @@ def load_model(path, preset, input_dim=7, pos_cls=False):
     return model
 
 
-def predict_strategy(model, A, B, num_a=6, num_b=3, input_dim=7):
+def predict_strategy(model, A, B, num_a=6, num_b=3, input_dim=6):
     """与 Transformer_predict 相同的解码逻辑（无 GA、无快速路径打印）。"""
     model.eval()
     # 输入规范化：B 升序后喂特征，输出 unsort 回调用方 B 空间（结构置换不变）
@@ -80,7 +80,7 @@ def true_max_score(A, B):
     return max_score
 
 
-def score_accuracy(model, n_hands, tag="", input_dim=7):
+def score_accuracy(model, n_hands, tag="", input_dim=6):
     """返回 (tie_aware_accuracy, mean_achieved, mean_bias, mse)"""
     hits = 0
     achieved_list = []
@@ -108,7 +108,7 @@ def score_accuracy(model, n_hands, tag="", input_dim=7):
     }
 
 
-def permutation_invariance(model, n_hands, tag="", input_dim=7):
+def permutation_invariance(model, n_hands, tag="", input_dim=6):
     """
     对每手牌遍历 B 的所有值排列（去重），统计：
       - 全排列都达到 max_score 的手牌占比 (full_invariance)
@@ -157,17 +157,14 @@ def main():
     ap.add_argument("--preset2", default="v2")
     ap.add_argument("--n", type=int, default=2000, help="准确率测试手牌数")
     ap.add_argument("--perm_n", type=int, default=400, help="置换不变性测试手牌数")
-    ap.add_argument("--dim1", type=int, default=7, help="模型1输入特征维度（旧模型6，新特征7）")
-    ap.add_argument("--dim2", type=int, default=7, help="模型2输入特征维度（旧模型6，新特征7）")
-    ap.add_argument("--future-score", action="store_true",
-                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
+    ap.add_argument("--dim1", type=int, default=6, help="模型1输入特征维度")
+    ap.add_argument("--dim2", type=int, default=6, help="模型2输入特征维度")
     ap.add_argument("--canonicalize", action="store_true",
                     help="推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套；结构置换不变）")
     ap.add_argument("--pos-cls", action="store_true",
                     help="模型用 pos 分类头（加载 pos_cls 训练的模型时配套）")
     args = ap.parse_args()
 
-    _T.use_future_score = args.future_score
     _T.canonicalize_inference = args.canonicalize
 
     print("device:", device)

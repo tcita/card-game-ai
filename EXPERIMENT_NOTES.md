@@ -5,7 +5,8 @@
 > 置换不变性：同一手牌遍历 B 全部排列，统计仍能命中最优的比例。
 >
 > **当前最佳模型：canon2m**（2M canonicalize，§6.9）——tie-aware 0.588、置换不变性 0.543、一致率 0.880。
-> Section 15 置换不变性问题已由 canonicalize 方向解决。
+> Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13）进一步把 tie-aware 推到 0.728（30万）。
+> **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，待 poscls2m（6维）重训后恢复。
 
 ---
 
@@ -42,23 +43,17 @@
 - 文档"Epoch 12 LR=1e-7"在该代码下不可能（epoch12 余弦≈4.9e-4），是记录错误；实际 epoch 12 来自 patience=2 早停。
 - **v1 的 0.04 分来自中等漂移 LR + 偏见数据 + 早停，不是小 LR。**
 
-### 3.2 GA 取证
-- GA 纯 numpy/CPU（GA.py 无 torch import），并行靠 `multiprocessing.Pool`。
-- `best_genome.pkl` 与文档基因组逐位一致；fitness 复现 46.14~46.88（文档 max 46.99）。
-- GA 置换不变性 ≈ tie-aware（全排列都解出或都解不出）：天生置换无关但贪心次优。
-
-### 3.3 测试集重生成
-- 重生成 10k 手（data_GA_skip.json）确认 (2,1,0)=0%，pos 目标偏位置 0（54%）。
+### 3.2 测试集重生成
+- 重生成 10k 手确认 (2,1,0)=0%，pos 目标偏位置 0（54%）。
 
 ---
 
-## 4. 三模型全景对比（n=2000 / decomp=300~400）
+## 4. 模型全景对比（n=2000 / decomp=300~400）
 
 | 模型 | tie-aware | 归一化 | MSE | order 错 | pos 错 | 置换不变性 | 置换命中率 |
 |---|---|---|---|---|---|---|---|
 | **v1** | **0.9565** | 0.9894 | 12.6 | **0%** | 4.8% | 0.228 | 0.649 |
 | v2 基线 | 0.376 | 0.775 | 356 | 13-14% | 51.7% | 0.083 | 0.312 |
-| GA | 0.126 | 0.830 | 147 | 56% | 31% | 0.14 | 0.14 |
 
 **关键洞察：v1 的 0.9565 是"背生成器分布"的假泛化**
 - v1 在正常读牌顺序下命中率极高，但同一手牌换 B 排列，只有 22.8% 仍命中最优。
@@ -222,45 +217,37 @@
 ### 6.10 EN.md §8 指标复刻（公平协议）+ 指标体系本身的缺陷
 - 用 EN.md §8 三张表指标（性能/偏差/t检验/Cohen's d）在公平协议下对比 GA / v1 / canon2m / 暴力递归真值（`AI_algorithm/tool/compare_en_metrics.py`，n=2000）：
 
-| 指标 | GA | v1 | canon2m | 真值 |
-|---|---|---|---|---|
-| 平均得分 | 49.0 | 58.6 | 49.9 | 59.1 |
-| MSE | 153 | **9.3** | 263 | — |
-| 平均偏差 | 10.1 | **0.55** | 9.25 | — |
-| Cohen's d | 1.42(大) | **0.18(极小)** | 0.70(中) | — |
-| 全排列达最优占比 | 0.163 | 0.210 | **0.553** | — |
+| 指标 | v1 | canon2m | 真值 |
+|---|---|---|---|
+| 平均得分 | 58.6 | 49.9 | 59.1 |
+| MSE | **9.3** | 263 | — |
+| 平均偏差 | **0.55** | 9.25 | — |
+| Cohen's d | **0.18(极小)** | 0.70(中) | — |
+| 全排列达最优占比 | 0.210 | **0.553** | — |
 
 - **核心发现：EN.md §8 指标体系会误导。** 单看 Table1-3，v1 是赢家（MSE 9.3、偏差 0.55、Cohen's d 极小，与 EN.md 原文结论一致）；canon2m 反而显得差（MSE 263）。但 v1 的 0.55 偏差是假象——它对"生成器习惯的 B 排列"给高分策略，换排列只有 21% 命中最优（§4 假泛化）。
 - **EN.md §8 只测"单次得分好不好"，看不到排列敏感性。** 必须补 Table4（置换不变性）才有意义：canon2m 全排列达最优 0.553，是 v1(0.210) 的 2.6 倍。canon2m 的价值在 Table4，不在 Table1-3。
-- GA 天生排列无关但贪心次优（全排列达最优 16%、单次得分也低）。
-- **坑（已修）：** `compare_en_metrics.py` 三个 transformer 同进程时，`_T.use_future_score`/`canonicalize_inference` 全局开关会互相污染——v1 的 future_score 会被 canon2m 的 False 覆盖，导致 v1 特征错位、性能假崩（MSE 从 9.3 飙到 211）。修法：每个 predictor 的 predict 函数在调用前强制设回自己的配置（§6.5 坑的复现与修复）。
+- **坑（已修）：** `compare_en_metrics.py` 多 transformer 同进程时，`canonicalize_inference` 全局开关会互相污染。修法：每个 predictor 的 predict 函数在调用前强制设回自己的配置。
+- **注：** v1（6维+future_score）与 canon2m（7维）在 future_score 清理、特征 7→6 维后评测失效，上述数字为清理前记录。待 poscls2m 重训后用 6 维新模型重跑。
 
-### 6.11 future_score 价值质疑 + B 重复盲区（2026-08-22 讨论）
+### 6.11 future_score 价值质疑与清理（2026-08-22）
 
 **质疑：future_score 作为 transformer 特征是否合理？**
-- `future_score` 本是递归/GA 的剪枝启发式（EN.md §620），估"剩余 B 还能贡献多少分"。它的价值模型基于"B=3 小规模非递归启发式优化"，本质是**把 GA 的贪心先验塞进 transformer 特征**。
-- 这有两个层面的不合理：
-  1. **病根层**（§6.1 已述）：它按 B 书写顺序的 `B[i+1:]` 累积算，内容级依赖排列 → 成了置换病根。canonicalize 已绕开（canon2m 训练时 `use_future_score=False`，该列恒为 0）。
-  2. **价值模型盲区层**（新发现）：future_score 的隐含假设是"只有与 A 相交的 B 牌才有价值"。但实证（下述）证明这个假设漏了 B 内部重复的高价值模式——**这是特征本身的设计缺陷，不是排列问题，canonicalize 没解决**。
-
-**B 重复盲区（实证）：**
-- `deal_cards_tool` 发牌统计（10万手）：B 内部有重复值 **18.18%**；其中"重复值不在 A 里"的边界情况 **4.27%**（非稀有）。
-- 规则验证（`simulate_insertion_tool`）：B=[5,5,9]、A=[1,2,3,7,4,6]（5 不在 A）时 max_score=**42**（远超平均 ~59 的归一化）；B=[5,5,5] 时 max_score=33。机制：两张同值牌（哪怕不在 A 里）一张插头、一张插尾，匹配后消掉整个 A，得 A 总和 + 2×该值。**future_score 会把这些牌估成低价值（与 A 不相交），与真实高价值系统性背离。**
-- `deal_cards_tool` 的 B[0] 强制相交约束（L136-139）本意是"保证有得分机会"，但它没堵住 B[1]/B[2] 为不相交重复值的情况——于是 4.27% 的样本是"特征上像低价值、实际高价值"的矛盾样本。
+- `future_score` 本是递归的剪枝启发式（估"剩余 B 还能贡献多少分"），价值模型基于"B=3 小规模非递归启发式优化"。
+- 两个层面的不合理：
+  1. **病根层**（§6.1 已述）：它按 B 书写顺序的 `B[i+1:]` 累积算，内容级依赖排列 → 成了置换病根。canonicalize 已绕开（canon2m 训练时该列恒为 0）。
+  2. **价值模型盲区层**：future_score 的隐含假设是"只有与 A 相交的 B 牌才有价值"。但实证证明这个假设漏了 B 内部重复的高价值模式——两张同值牌（哪怕不在 A 里）一张插头、一张插尾，匹配后消掉整个 A，得 A 总和 + 2×该值（B=[5,5,9]、A=[1,2,3,7,4,6] 时 max_score=42）。future_score 会把这些牌估成低价值，与真实高价值系统性背离。**且 `calculate_future_score_default` 有死代码 bug：B 重复+与A无交集的修正分支被早退 return 挡住，永远执行不到。**
 
 **方向 B 的排除（重要）：**
 - 讨论中提出"把启发式先验换成显式策略逻辑"（A∩B 时怎么打、B 重复时怎么打）。
-- **否决理由**：这等于针对 B=3 小规模写专用解法，使 transformer 和递归都失去意义——整个 surrogate modeling 前提（EN.md §611）坍塌。方向 B 不在候选内。
+- **否决理由**：这等于针对 B=3 小规模写专用解法，使 transformer 和递归都失去意义——整个 surrogate modeling 前提坍塌。方向 B 不在候选内。
 - 正确归属：future_score 的去留是**纯特征清理**问题，不涉及策略逻辑编码。
 
-**当前事实状态：**
-- canon2m 训练时 `use_future_score=False`，future_score 列**已是恒 0 死列**，不提供信息也不提供错误信号。当前模型的 B 重复盲区（若存在）来自**模型没学好该策略**，不是特征里有错误信号。
-- 删 future_score（7→6 维）需重训，收益极小（恒 0 列对 transformer 几乎无影响），应等下次质量改动需重训时顺便清理，不值得单独为它重训。
-
-**待验证（决策前提）：**
-- [ ] 量化 canon2m 在 B 重复样本（18%）和 B 重复+非相交样本（4.27%）上的 tie-aware，看是否显著低于整体 0.588。
-  - 若不显著 → 模型已自己学会 B 重复策略，future_score 死列可直接清理，无需动架构。
-  - 若显著 → 是质量短板，需决定"加结构特征 / 改解码候选 / 其他"——但**不回到显式规则**（方向 B 已排除）。
+**最终决策：全仓库移除 future_score。**
+- 与 GA 一起清理（GA 是 future_score 的发源地，GA 删后 future_score 无存在理由）。
+- 特征 7→6 维：A 行去 `intersection_size/num_a`（对 A 行是死特征，整个 A∩B 大小对 A 行间无区分度），B 行去 `future_score_ratio`。A/B 均为 6 维 `[val/sum, is_extreme, z_score/rel_pos, min_max, ..., val/13]`。
+- `calculate_future_score_default`/`calculate_future_score_new`/`_future_score_cache`/`calculate_score_by_strategy`/`load_best_genome` 全部从 tool.py 删除。
+- 代价：canon2m/poscls01（7维训练）评测失效，需 6 维重训（poscls2m）。可接受——新模型会替代。
 
 ### 6.12 发牌协议改为全随机 + 滤 0 分（2026-08-22）
 
@@ -284,17 +271,58 @@
 - §443 静态上界：加澄清"此上界与发牌分布无关，是忽略匹配时所有 (A,B) 组合的理论上限"。
 - §613-617 Caching/DP：标题改 Top-Down/Why Not Bottom-Up（非对立），正文理顺"memoization 即 DP 自顶向下实现"。
 
+### 6.13 pos 分类头验证（exp_poscls01，30万·15ep）✅ 大成功
+- **背景**：canon2m pos 错误 33.5% 是短板。诊断（§7 待办）证明 pos 预测值离合法位置仅 0.09，但 `int()` 取整落在非法整数 → 是**解码缺陷**而非模型不会。方案：pos 从回归（MSE）改成分类头（每元素 9 个位置类，argmax + 非法位置掩码）。
+- **配置**：data_tie_300k（旧分布，pos_ties）+ canonicalize_b=True + pos_cls=True + 7 维 + pos_weight=1.0。loss 收敛至 1.846（pos_cls 的 CE 损失地板天然高于 MSE，不可与 canon 的 1.1 直接比）。
+
+| 指标 | canon01基线(MSE pos) | **poscls01(pos_cls)** | canon2m(2M MSE pos) |
+|---|---|---|---|
+| tie-aware | 0.5375 | **0.7275** | 0.588 |
+| 归一化得分 | 0.826 | 0.920 | — |
+| order 错误 | 9.7% | 7.7% | 11.5% |
+| **pos 错误** | **40.3%** | **20.0%** | 33.5% |
+| pos 均差 | 20.4 | 16.3 | 19.0 |
+| 置换不变性 | — | 0.710 | 0.543 |
+| 输出一致率 | — | 0.892 | 0.880 |
+
+- **判定：达标且值得上全量**（tie-aware 0.728≥0.45 ✓，一致率 0.892≥0.7 ✓，提升 +0.19 远超阈值 0.05）。
+- **诊断成立**：pos 分类头消灭"取整落非法位置"缺陷，pos 错误从 40.3% 砍到 20.0%（减半），tie-aware 从 0.54 跳到 0.73。同时 order 错误也降（7.7%，pos 不再拖累 order 头学习）。
+- **关键**：poscls01 仅用 30万 就已超越 2M canon2m（tie-aware 0.728 > 0.588）——pos 分类头是比数据规模更高效的提升杠杆。
+- **下一步**：上 2M 全量 + 全随机新数据（canonicalize + pos_cls），预期 tie-aware ~0.75+、pos 错误进一步降。
+
+### 6.14 GA 与 future_score 全仓库移除（2026-08-22）
+
+**决策：移除 GA + future_score + 依赖它们的死变体，仓库收敛为单 transformer 叙事。**
+
+**GA 移除理由：**
+- GA 作为研究对象已死：2维重训后平均 41.74 / tie-aware 0.013，比 canon2m（50.23 / 0.597）差一大截，且无低成本变好路径（加前瞻=递归、加规则=已排除的方向B）。
+- 生产兜底失效：GA 对 canon2m 几乎永不赢，`Transformer_predict_batch_plus_GA` 的"取更优者"集成是死重。
+- future_score 是 GA 的剪枝启发式，已渗透成 Trans.py 的死列（`use_future_score=False`），且有死代码盲区。GA 删后 future_score 无存在理由。
+
+**GA 特征工程冗余分析（保留作教训）：** per-card Z-score 标准化下，GA 的 6 维特征里 `new_length`（= const - removal_length）、`sum_new_A`（= const - score）是线性负冗余，`B_card_proportion` 同一张牌恒定→死特征。只有 `[score, removal_length]` 是独立信号方向。future_score 不是死特征（随 pos 变），但有盲区。这证明 GA 的 genome 搜索空间被冗余特征稀释——但即便精简到 2 维，GA 的贪心次优仍是架构本质，无法靠特征工程弥补。
+
+**清理范围：**
+- 删文件：`GA.py`、`TAA_Trans.py`、`Enhanced_Trans.py`、`AttentionMap_Trans.py`、`transformer_score.py`（4 个无活跃 import 的死变体）、`unit_test/new_future_score_test.py`、`data_GA_*.json`、`best_genome*.pkl`。
+- `tool.py`：删 `calculate_future_score_default/new`、`_future_score_cache`、`calculate_score_by_strategy`、`load_best_genome`。
+- `Trans.py`：删 GA import / hybrid 函数，新增纯 `Transformer_predict_batch`；future_score 死列移除（7→6 维，A 行去 `intersection_size/num_a`，B 行去 `future_score_ratio`）；`use_future_score` 全局开关删除。
+- `server.py`：纯 transformer 推理（指向 canon2m + v2 架构 + canonicalize，待 poscls2m 重训后更新）。
+- 评测脚本：删 GA 对比、`--future-score` 开关、`--dim` 默认 7→6。
+- 文档：EN.md 删 GA 段落（§2/§3/§7-14 集成/§15/PartIII），README/.gitignore 同步。
+
+**代价：** canon2m/poscls01（7维）评测失效，v1/tie2m（依赖 future_score）评测失效。待 poscls2m（6维）重训后恢复评测能力。
+
+---
+
 **待做：**
 - [ ] 用新生成器跑 2M 全随机数据（data_uniform_2m.jsonl）。
-- [ ] 重训（canonicalize + pos_cls 若 poscls01 验证成功 + 新数据）。
-- [ ] poscls01 仍在跑（旧数据，验证 pos 分类头架构，与发牌分布无关）。
+- [ ] 重训（canonicalize + pos_cls + 全随机新数据，2M，6维特征）。poscls01 已验证 pos_cls 有效（§6.13）。
 
 ---
 
 ## 7. 结论与待办
 
 ### 已验证结论
-1. **canon2m（2M canonicalize）是当前最佳真实模型**：tie-aware 0.588（超 tie2m 0.563）、置换不变性 0.543、输出一致率 0.880、order 错误 11.5%。详见 §6.9。
+1. **canon2m（2M canonicalize）是当前已发布最佳真实模型**：tie-aware 0.588（超 tie2m 0.563）、置换不变性 0.543、输出一致率 0.880、order 错误 11.5%。详见 §6.9。**注：poscls01（30万）已以 0.728 超越之，待 2M 全量重训后成为新最佳。**
 2. pos 标签歧义已解决（tie-aware 集合目标）；order tie-aware 方向已证伪。
 3. 数据规模收益衰减快，5M 不值得跑。
 4. **置换不变性是真难题**：v1（0.228）> tie2m（0.143~0.170）> shpos（0.210），全部不达标——**直到 canonicalize 才达标**。
@@ -317,45 +345,44 @@
 - [x] 跑 canonicalize 30万·15ep（exp_canon01）：达标（tie-aware 0.556、一致率 0.925）。详见 §6.8。
 - [x] 上 2M 全量（exp_canon2m）：达标且历史最佳（tie-aware 0.588、置换不变性 0.543、一致率 0.880）。详见 §6.9。
 - [x] EN.md §8 公平协议复刻 + Table4 置换不变性（compare_en_metrics.py）。详见 §6.10。
-- [ ] **pos 头优化**：canon2m pos 错误 33.5%（短板），pos 分类头实验进行中（exp_poscls01，诊断证明预测值离合法位置仅 0.09，取整落空是解码缺陷）。
-- [ ] **发牌协议改全随机+滤0分**（§6.12）：代码已改完，待跑 2M 新数据 + 重训。
-- [ ] **B 重复盲区量化**（§6.11）：测 canon2m 在 B 重复样本上的 tie-aware，判定是否为质量短板。future_score 去留取决于此结果。
-- [ ] **文档重构 EN.md**：§8 旧三表（3050+有偏生成器）换 compare_en_metrics 公平协议四表；压缩 §2 GA 实现；置换/泛化旧补丁讨论换 canonicalize 结果。详见 §8 文档决策。
-- [ ] 更新 `two_model_comparing.py`/`evaluate_permutation.py`/`failure_mode_analysis.py`：已硬编码 input_dim=7，需支持 --dim 6 评测旧模型（部分已支持 --dim/--dim1/--dim2）。
+- [x] **pos 头优化**：pos 分类头（exp_poscls01，30万）大成功——pos 错误 40.3%→20.0%、tie-aware 0.54→0.73，诊断（取整落空是解码缺陷）成立。详见 §6.13。待上 2M 全量。
+- [x] **发牌协议改全随机+滤0分**（§6.12）：代码已改完，待跑 2M 新数据 + 重训。
+- [x] **GA 与 future_score 全仓库移除**（§6.14）：代码 + 文档清理完成，特征 7→6 维。
+- [ ] **文档重构 EN.md**：§8 旧三表换 compare_en_metrics 公平协议四表；置换/泛化旧补丁讨论换 canonicalize 结果（GA 段落已删）。详见 §8 文档决策。
+- [ ] 评测脚本 --dim 默认已改 6；旧模型（v1/canon2m）评测失效，待 poscls2m 重训后恢复。
 
 ### 脚本清单
 - `AI_algorithm/tool/small_exp.py`：小样本方向验证（--tie-pos / --tie-order / --shared-pos / --set-pool / --consist / --canonicalize / --tag；训完自动出 tie-aware+失败分解+置换不变性+一致率+达标判定）
 - `AI_algorithm/tool/prep_tie_pos.py`：预计算 pos_ties（--full 生成 best_orders+pos_map）
 - `AI_algorithm/tool/two_model_comparing.py`：公平评测（make_predictor 支持 canonicalize 参数）
 - `AI_algorithm/evaluate_permutation.py`：置换不变性（--canonicalize）
-- `AI_algorithm/tool/eval_tta.py`：plain / TTA / vote 三方式对比（--dim / --future-score / --shared-pos / --set-pool）
-- `AI_algorithm/tool/perm_consistency.py`：秒级置换一致性（纯前向、无真值，--dim / --future-score / --set-pool / --canonicalize；导出 measure_consistency 供 small_exp 复用）
-- `AI_algorithm/Trans.py`：`build_enhanced_features`（7 维含值身份，use_future_score 开关），`TransformerMovePredictor(b_shared_pos / b_set_pool / 值排序位置)`，`train_model`（pos_weight、tie-aware min-MSE、log_file、consist_lambda、canonicalize_b），`canonical_sigma`/`canonicalize_inference` 推理开关
+- `AI_algorithm/tool/eval_tta.py`：plain / TTA / vote 三方式对比（--dim / --shared-pos / --set-pool）
+- `AI_algorithm/tool/perm_consistency.py`：秒级置换一致性（纯前向、无真值，--dim / --set-pool / --canonicalize；导出 measure_consistency 供 small_exp 复用）
+- `AI_algorithm/Trans.py`：`build_enhanced_features`（6 维：删 future_score 死列 + A 行 intersection 死特征），`TransformerMovePredictor(b_shared_pos / b_set_pool / 值排序位置 / pos_cls)`，`train_model`（pos_weight、tie-aware min-MSE/分类、log_file、consist_lambda、canonicalize_b），`canonical_sigma`/`canonicalize_inference` 推理开关，`Transformer_predict_batch`（纯 transformer 批预测，替代已删的 GA 混合）
 
 ### 训练日志
 - 训练进度/损失写入 `logs/<tag>.log`（small_exp）或 `training.log`（run_train_transformer，gitignored）。
 
 ---
 
-## 8. 文档决策：EN.md 重构与 GA 去留（2026-08-22 讨论）
+## 8. 文档决策：GA 移除与 EN.md 重构（2026-08-22）
 
 ### 背景
-- EN.md 是一年前写的，最近只审查到 §3（Transformer 实现）就发现生成器问题，§3 以下数据全部基于旧的有偏生成器 + 3050 显卡，不可信。
-- GA 最近在 5060 上重训过（best_genome.pkl 是新工件），但 EN.md §8 的对比表仍是旧数字。
-- 之前为打补丁塞了置换不变性/泛化讨论，无效；现在已定位病根（§6.1）并用 canonicalize 解决（§6.9）。
+- EN.md 是一年前写的，§3 以下数据基于旧的有偏生成器 + 3050 显卡，不可信。
+- GA 在 5060 上重训过，2维全随机后平均 41.74 / tie-aware 0.013，比 canon2m 差一大截。
+- 病根已定位（§6.1 future_score 书写顺序依赖）并用 canonicalize 解决（§6.9）。
 
-### 决策：GA 不删，降级 + 刷新数据
-GA 不只是对比表里的一个数字，删掉会牵连三处，且无收益：
-1. **GA 是替代建模叙事的动机**（EN.md §611：穷举不可行→启发式 GA→替代模型 transformer）。删掉 GA，transformer 失去基线参照，文档价值变弱。
-2. **GA 在生产推理路径**：`server.py:137` 调 `Transformer_predict_batch_plus_GA`（transformer+GA 混合，每手取更优者）。删 GA 会牵动能跑的工作代码，范围蔓延。
-3. **future_score 因果线**：future_score 当初为 GA 剪枝设计（§620），正是它成了 transformer 置换病根（§6.1），canonicalize 才去解决。删 GA 切断这条"知道问题出在哪"的最有力证据。
-4. GA 工件是新（5060 重训），只有 EN.md 的*数字*旧——修法是重跑对比（已做 compare_en_metrics.py），不是删章节。
+### 决策（最终）：全仓库移除 GA + future_score
+此前曾考虑"GA 不删、降级 + 刷新数据"，但进一步分析后改判为完全移除：
+1. **GA 作为研究对象已死**：2维重训后 tie-aware 0.013，无低成本变好路径（加前瞻=递归、加规则=已排除的方向B）。
+2. **生产兜底失效**：canon2m tie-aware 0.588 vs GA ~0.13，GA 几乎永不赢，"取更优者"集成是死重。
+3. **future_score 是 GA 的剪枝启发式**，已渗透成 transformer 死列且有死代码盲区。GA 删后 future_score 无存在理由，两侧一起清理。
+4. **叙事不需要 GA 活跃代码**：surrogate modeling 动机由"穷举不可行→递归→transformer 替代"支撑，future_score 因果线由实验笔记记录（§6.1/§6.11/§6.14），不需要 GA.py 作为物证。
 
-### 真正该改的
+### EN.md 重构方向
 - **§8 旧三表**（3050+有偏生成器）→ 换 compare_en_metrics 公平协议四表（含 Table4 置换不变性）。
 - **置换/泛化旧补丁讨论** → 换 canonicalize 结果（§6.7-6.10）。
-- **§2 GA 实现（182 行）** → 压缩为框架概述 + future_score 来源 + 基线定位，不展开实现细节。
-- **混合推理路径**（代码层，与文档分开）：canon2m tie-aware 0.588 vs GA 0.13，GA 几乎不会赢，"取更优者"集成性价比已很低。是否移除是代码决策，待定。
+- **GA 段落**（§2 实现、§3 future_score、§7-14 对比/集成、§15、PartIII）→ 全删，文档收敛为单 transformer 叙事。
 
-### 指标体系教训（§6.10 延伸）
-EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何 GA vs transformer 对比必须补 Table4，否则结论会错。**
+### 指标体系教训（§6.10 延伸，保留）
+EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何模型对比必须补 Table4，否则结论会错。**

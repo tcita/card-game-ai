@@ -2,7 +2,6 @@ import sys
 import os
 import torch
 from flask import Flask, request, jsonify
-import pickle
 from waitress import serve
 import logging  # 1. 导入 logging 模块 (Import logging module)
 
@@ -12,9 +11,7 @@ import logging  # 1. 导入 logging 模块 (Import logging module)
 #    - format: 定义了每条日志的输出格式，包含 时间、日志级别、日志消息
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# 假设 Trans.py 和 GA.py 在同一目录下或在 Python 的搜索路径中
-# from Trans import TransformerMovePredictor, Transformer_predict_batch_plus_GA
-from AI_algorithm.Trans import TransformerMovePredictor, Transformer_predict_batch_plus_GA
+from AI_algorithm.Trans import TransformerMovePredictor, Transformer_predict_batch
 # --- 全局变量和模型加载 (Global Variables and Model Loading) ---
 
 app = Flask(__name__)
@@ -24,9 +21,8 @@ app = Flask(__name__)
 # 直接指定使用cpu
 device = torch.device("cpu")
 
-# 初始化模型和基因组变量 (Initialize model and genome variables)
+# 初始化模型变量 (Initialize model variables)
 TR_MODEL = None
-GENOME_FOR_ASSIST = None
 NUM_A = 6
 NUM_B = 3
 
@@ -45,29 +41,27 @@ def resource_path(relative_path):
 
 
 # 定义模型路径 (Define model paths)
-MODEL_PATH = resource_path("trained/transformer_move_predictor_6x3.pth")
-GENOME_PATH = resource_path("trained/best_genome.pkl")
+# TODO: 待 poscls2m 重训后更新为最终模型（canonicalize + pos_cls + 6维特征）
+MODEL_PATH = resource_path("trained/exp_canon2m.pth")
 # MODEL_PATH = resource_path("AI_algorithm/trained/transformer_move_predictor_6x3.pth")
-# GENOME_PATH = resource_path("AI_algorithm/trained/best_genome.pkl")
 
 def load_models():
     """
-    加载 Transformer 模型和 GA 基因组到全局变量中。
-    (Load Transformer model and GA genome into global variables)
+    加载 Transformer 模型到全局变量中。
+    (Load Transformer model into global variables)
     """
-    global TR_MODEL, GENOME_FOR_ASSIST
+    global TR_MODEL
 
     # 3. 将 print 语句改为 logging.info，让所有输出格式统一 (Use logging.info for consistent output format)
     logging.info(f"Server is using device: {device}")
     logging.info(f"Loading model from path: {MODEL_PATH}")
-    logging.info(f"Loading genome from path: {GENOME_PATH}")
 
     try:
-        # ... (模型加载逻辑保持不变) (Model loading logic remains unchanged) ...
-        d_model = 256
-        nhead = 4
-        num_encoder_layers = 3
-        dim_feedforward = 512
+        # v2 架构（canon2m/poscls 系列：d_model=512, 6层, ff=2048, 6维特征, canonicalize 推理）
+        d_model = 512
+        nhead = 8
+        num_encoder_layers = 6
+        dim_feedforward = 2048
         input_dim = 6
 
         TR_MODEL = TransformerMovePredictor(
@@ -80,16 +74,12 @@ def load_models():
         TR_MODEL.eval()
         logging.info(f"Transformer model successfully loaded from '{MODEL_PATH}'")
 
-        with open(GENOME_PATH, 'rb') as f:
-            GENOME_FOR_ASSIST = pickle.load(f)
-        logging.info(f"GA genome successfully loaded from '{GENOME_PATH}'")
-
     except FileNotFoundError as e:
-        logging.error(f"Error: Model or genome file not found - {e}")  # 改为 logging.error (Changed to logging.error)
+        logging.error(f"Error: Model file not found - {e}")
         input("Press Enter to exit...")
         exit(1)
     except Exception as e:
-        logging.error(f"Unknown error occurred while loading models: {e}", exc_info=True)  # exc_info=True 会自动附带 traceback 信息 (exc_info=True automatically includes traceback info)
+        logging.error(f"Unknown error occurred while loading models: {e}", exc_info=True)
         input("Press Enter to exit...")
         exit(1)
 
@@ -134,8 +124,11 @@ def predict():
         logging.info(f"Preparing to call AI model for prediction with card groups A: {A_batch}, B: {B_batch}")
 
         # --- 调用核心预测函数 (Call core prediction function) ---
-        moves_batch = Transformer_predict_batch_plus_GA(
-            A_batch=A_batch, B_batch=B_batch, genomeforassist=GENOME_FOR_ASSIST,
+        # canon2m/poscls 系列训练时用 canonicalize_b，推理需开启 canonicalize_inference
+        import AI_algorithm.Trans as _T
+        _T.canonicalize_inference = True
+        moves_batch = Transformer_predict_batch(
+            A_batch=A_batch, B_batch=B_batch,
             TR_model=TR_MODEL, num_a=NUM_A, num_b=NUM_B, device=device
         )
 

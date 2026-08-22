@@ -7,10 +7,8 @@ import time
 import torch
 import torch.nn as nn
 
-from AI_algorithm.GA import GA_Strategy
 from AI_algorithm.brute_force import recursive_Strategy
-from AI_algorithm.tool.tool import calculate_future_score_default, load_best_genome, \
-    deal_cards_tool, strategy_TrueScore
+from AI_algorithm.tool.tool import deal_cards_tool, strategy_TrueScore
 
 
 
@@ -23,7 +21,6 @@ else:
 #
 # def calculate_score(A, B, order, moves):
 #     strategy = [[int(order[i]), int(moves[i])] for i in range(len(order))]
-#     total_score = calculate_score_by_strategy(A, B, strategy)
 #     return total_score
 
 
@@ -106,7 +103,7 @@ class PositionalEncoding(nn.Module):
 
 
 class TransformerMovePredictor(nn.Module):
-    def __init__(self, input_dim=7, d_model=128, nhead=8, num_encoder_layers=3,
+    def __init__(self, input_dim=6, d_model=128, nhead=8, num_encoder_layers=3,
                  dim_feedforward=512, dropout=0.1, num_a=6, num_b=3,
                  b_shared_pos=False, b_set_pool=False, pos_cls=False):
         super(TransformerMovePredictor, self).__init__()
@@ -365,8 +362,6 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
         B_counter[val] = B_counter.get(val, 0) + 1
     B_duplicates = sum(count - 1 for count in B_counter.values())
 
-    intersection_size = len(set(A) & set(B))
-
     positions_in_A = {a_val: i for i, a_val in enumerate(A)}
 
     A_min, A_max = min(A), max(A)
@@ -374,7 +369,6 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
     A_mean, A_std = np.mean(A), np.std(A)
     A_sum = sum(A)
     B_sum = sum(B)
-    total_sum = A_sum + B_sum
     range_size = A_max - A_min
 
     enhanced_sequence = []
@@ -390,7 +384,6 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
             z_score,
             relative_position,
             min_max_scaled,
-            intersection_size / num_a,
             val / 13.0
         ])
 
@@ -399,16 +392,9 @@ def build_enhanced_features(A, B, num_a=6, num_b=3):
         position_in_A = positions_in_A.get(val, -1)
         relative_position_in_A = position_in_A / num_a if position_in_A >= 0 else -0.1
         is_extreme = 1.0 if (val == B_min or val == B_max) else 0.0
-        if use_future_score:
-            remaining_B = B[i + 1:] if i < len(B) - 1 else []
-            future_score = calculate_future_score_default(A, remaining_B)
-            future_score_ratio = future_score / total_sum if total_sum > 0 else 0
-        else:
-            future_score_ratio = 0.0
 
         enhanced_sequence.append([
             val / B_sum,
-            future_score_ratio,
             is_in_A,
             relative_position_in_A,
             B_duplicates / num_b,
@@ -427,8 +413,7 @@ def prepare_data_transformer(sample: dict, num_a=6, num_b=3, permute_b=False, fi
     permute_b=True 时启用置换增强：对 B 施加随机置换 sigma，并按 sigma 同步
     重映射特征与 order/pos 标签，使模型对所有 B 排列等价（训练时每 epoch 变化）。
     canonicalize_b=True 时启用输入规范化：sigma = argsort(B)（稳定升序），
-    把任意 B 排列确定性映射到同一升序输入。future_score 随之在升序顺序上算
-    （消除"特征内容级依赖书写顺序"的病根），且任意排列→同一输入→结构上置换不变。
+    把任意 B 排列确定性映射到同一升序输入。任意排列→同一输入→结构上置换不变。
     canonicalize_b 与 permute_b 互斥（前者确定性、后者随机）。
     fixed_sigma 指定排列时用它（一致性正则的第二个排列），否则随机。
     返回 (input_sequence, order_target, pos_target, pos_ties, sigma, inv)，
@@ -504,8 +489,6 @@ import signal
 stop_training = False
 # 置换增强开关：训练时对 B 施加随机置换（由 run_train_transformer.py 或直接赋值开启）
 permute_b = False
-# future_score 特征开关：True 保留（原始），False 归零（移除该列信息）
-use_future_score = False
 # 输入规范化开关：训练(canonicalize_b)/推理时把 B 确定性升序，结构上保证置换不变。
 # 推理侧各 predict 函数检查此开关；训练侧由 train_model(canonicalize_b=) 控制。
 canonicalize_inference = False
@@ -579,7 +562,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
     torch.backends.cudnn.allow_tf32 = True
 
     # 初始化模型
-    model = TransformerMovePredictor(input_dim=7, d_model=d_model, nhead=nhead,
+    model = TransformerMovePredictor(input_dim=6, d_model=d_model, nhead=nhead,
                                      num_encoder_layers=num_encoder_layers,
                                      dim_feedforward=dim_feedforward, dropout=dropout,
                                      num_a=num_a, num_b=num_b, b_shared_pos=b_shared_pos,
@@ -697,7 +680,7 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                 order_loss = order_criterion(order_logits, order_targets)
 
                 if pos_cls:
-                    # pos 分类头：tie-aware soft target。
+                    # pos 分类头：tie-aware soft target（向量化，避免 Python 三重循环）。
                     # pos_ties 是该样本全部达 max_score 的位置元组集合（平均 ~38 条）。
                     # 每个元素把它所有合法位置标 1/K 做 soft target，CrossEntropy 朝合法集合均匀分布回归。
                     # 第 k 步实际合法范围 0..num_a+k（共 num_a+k+1 个），超出范围类别 mask -inf。
@@ -706,22 +689,30 @@ def train_model(train_data, epochs=300, batch_size=64, model_path="./trained/tra
                     B_b = pos_cls_logits.size(0)
                     pos_max = num_a + num_b  # 9
                     step_max = [num_a + k for k in range(num_b)]  # 第k步最大合法位置 6,7,8
-                    # 构造 soft target (B, 3, pos_max)
+                    # 向量化构造 soft target：展平所有 (b, step, pos) 三元组 + 权重 1/K
                     tgt = torch.zeros(B_b, num_b, pos_max, device=device)
+                    flat_b, flat_s, flat_p, flat_w = [], [], [], []
                     for b in range(B_b):
                         ties = pos_ties_batch[b]
                         if ties:  # 有合法集合：均匀分布
                             k = len(ties)
+                            w = 1.0 / k
                             for tup in ties:
                                 for step in range(num_b):
                                     p = int(tup[step])
                                     if p <= step_max[step]:
-                                        tgt[b, step, p] += 1.0 / k
+                                        flat_b.append(b); flat_s.append(step); flat_p.append(p); flat_w.append(w)
                         else:  # 无 pos_ties：退化为单点 hard target
                             for step in range(num_b):
                                 p = int(pos_targets[b, step].item())
                                 if p <= step_max[step]:
-                                    tgt[b, step, p] = 1.0
+                                    flat_b.append(b); flat_s.append(step); flat_p.append(p); flat_w.append(1.0)
+                    if flat_b:
+                        idx_b = torch.tensor(flat_b, device=device)
+                        idx_s = torch.tensor(flat_s, device=device)
+                        idx_p = torch.tensor(flat_p, device=device)
+                        vals = torch.tensor(flat_w, device=device, dtype=torch.float32)
+                        tgt.index_put_((idx_b, idx_s, idx_p), vals, accumulate=True)
                     # mask 非法位置（超出 step_max 的类别）logit 设 -inf，避免被选
                     mask = torch.zeros(B_b, num_b, pos_max, dtype=torch.bool, device=device)
                     for step in range(num_b):
@@ -883,7 +874,7 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
         if len(A) != num_a or len(B) != num_b:
             raise ValueError(f" 期望输入 A 长度为 {num_a}, B 长度为 {num_b}, 但收到 A:{len(A)}, B:{len(B)}")
 
-        # 输入规范化：把 B 确定性升序后喂特征工程（future_score 随之在升序上算），
+        # 输入规范化：把 B 确定性升序后喂特征工程，
         # 输出 order 相对升序 B，最后 unsort 回调用方传入的 B 空间
         if canonicalize_inference:
             sigma = canonical_sigma(B)
@@ -932,7 +923,6 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
         traceback.print_exc()
         print("返回默认策略")
         default_strategy = [[i, 1] for i in range(len(B))]
-        # default_score = calculate_score_by_strategy(A, B, default_strategy)
         return default_strategy
 
 
@@ -942,7 +932,6 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
 import torch
 import numpy as np
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 
 
@@ -987,22 +976,13 @@ def _run_transformer_inference(TR_model, A_batch, B_batch, model_inference_indic
     return tr_moves_map
 
 
-def _run_ga_strategy(genomeforassist, A_batch, B_batch, model_inference_indices):
+def Transformer_predict_batch(A_batch, B_batch, TR_model, num_a=6, num_b=3, device=None):
     """
-    私有辅助函数：专门为需要推理的样本执行 GA 策略。
-    返回一个字典，键是原始索引，值是GA生成的走法。
+    纯 Transformer 批量预测：对每个 (A, B) 用模型推理出策略。
+    - 快速路径：A∩B=∅ 且 B 无重复 → 任意插入都不得分，直接返回 [[0,0],[1,0],[2,0]]。
+    - 其余样本走模型推理（_run_transformer_inference）。
+    推理开关 canonicalize_inference 由 _run_transformer_inference 内部读取。
     """
-    ga_moves_map = {}
-    for idx in model_inference_indices:
-        A = A_batch[idx]
-        B = B_batch[idx]
-        move_GA = GA_Strategy(genomeforassist, A, B)
-        ga_moves_map[idx] = move_GA
-    return ga_moves_map
-
-
-def Transformer_predict_batch_plus_GA(A_batch, B_batch, genomeforassist, TR_model, num_a=6, num_b=3, device=None):
-
     try:
         batch_size = len(A_batch)
         if not isinstance(TR_model, TransformerMovePredictor):
@@ -1028,59 +1008,28 @@ def Transformer_predict_batch_plus_GA(A_batch, B_batch, genomeforassist, TR_mode
 
         moves_batch = [None] * batch_size
 
-        # 1. 处理快速路径样本
+        # 1. 快速路径样本：A∩B=∅ 且 B 无重复，任意策略都 0 分
         for idx in fast_path_indices:
             moves_batch[idx] = [[0, 0], [1, 0], [2, 0]]
 
-        # 如果没有需要模型推理的样本，直接返回
         if not model_inference_indices:
             return moves_batch
 
-        # 2. 并行处理需要模型推理的样本
-        tr_moves_map = {}
-        ga_moves_map = {}
+        # 2. 模型推理
+        tr_moves_map = _run_transformer_inference(
+            TR_model, A_batch, B_batch, model_inference_indices, num_a, num_b, device
+        )
 
-        # 使用线程池并行执行 Transformer 推理和 GA 计算
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            # 提交Transformer任务
-            tr_future = executor.submit(
-                _run_transformer_inference,
-                TR_model, A_batch, B_batch, model_inference_indices, num_a, num_b, device
-            )
-            # 提交GA任务
-            ga_future = executor.submit(
-                _run_ga_strategy,
-                genomeforassist, A_batch, B_batch, model_inference_indices
-            )
-            # 获取结果
-            tr_moves_map = tr_future.result()
-            ga_moves_map = ga_future.result()
-
-        # 3. 比较并选择最优结果
         for idx in model_inference_indices:
-            A = A_batch[idx]
-            B = B_batch[idx]
-
-            moves_TR = tr_moves_map.get(idx)
-            moves_GA = ga_moves_map.get(idx)
-
-            # 如果某个策略没有返回结果（理论上不应发生），则设置一个极差的分数
-            score_TR = strategy_TrueScore(A, B, moves_TR) if moves_TR else float('inf')
-            score_GA = strategy_TrueScore(A, B, moves_GA) if moves_GA else float('inf')
-
-            if score_GA < score_TR:
-                moves_batch[idx] = moves_GA
-            else:
-                moves_batch[idx] = moves_TR
+            moves_batch[idx] = tr_moves_map.get(idx, [[j, 1] for j in range(num_b)])
 
         return moves_batch
 
     except Exception as e:
-        print(f"批量使用 Transformer+GA 预测时出错: {str(e)}")
+        print(f"批量 Transformer 预测时出错: {str(e)}")
         traceback.print_exc()
         print("返回默认策略")
 
-        # 错误回退策略
         default_moves = []
         for i in range(batch_size):
             default_strategy = [[j, 1] for j in range(len(B_batch[i]))]
@@ -1243,7 +1192,7 @@ def black_hole(value):
 
 def execution_time():
 
-    total_time_transformer_P_GA = 0
+    total_time_transformer_batch = 0
 
     total_time_recursive = 0
 
@@ -1287,9 +1236,6 @@ def execution_time():
     test_cases=[]
 
 
-    # 辅助GA模型载入
-    genomeforassist = load_best_genome("./trained/best_genome.pkl")
-
     ## Transformer模型载入
     model_path_1 = "./trained/transformer_move_predictor_6x3.pth"
     model1.load_state_dict(torch.load(model_path_1, map_location=device))
@@ -1307,11 +1253,11 @@ def execution_time():
         test_cases.append((list(A), list(B)))
 
 
-#计算Transform+GA 预测 运行的时间--------------------------------------------------------------
+#计算批量 Transformer 预测 运行的时间--------------------------------------------------------------
 
     start_time_tg = time.perf_counter()
 
-    move_t = Transformer_predict_batch_plus_GA(A_batch, B_batch,genomeforassist, model1, num_a=num_a_test, num_b=num_b_test)
+    move_t = Transformer_predict_batch(A_batch, B_batch, model1, num_a=num_a_test, num_b=num_b_test)
 
 
     # 因为得到的返回值move是批次的(列表),这里模拟将得到的列表中的元素取出操作消耗的时间
@@ -1324,18 +1270,7 @@ def execution_time():
 
 
 
-    total_time_transformer_P_GA += (end_time_tg - start_time_tg)
-#GA算法运行的时间 -----------------------------------------------------------------------------
-    total_time_GA=0
-    start_time_g = time.perf_counter()
-    for A_copy, B_copy in test_cases:
-        move_GA = GA_Strategy(genomeforassist, A_copy, B_copy)
-
-        # 保证解释器不优化未使用的move_GA
-        black_hole(move_GA)
-    end_time_g = time.perf_counter()
-
-    total_time_GA += (end_time_g - start_time_g)
+    total_time_transformer_batch += (end_time_tg - start_time_tg)
 
 #递归穷举运行的时间-----------------------------------------------------------------------------
     start_time_r = time.perf_counter()
@@ -1355,7 +1290,7 @@ def execution_time():
     for A_copy, B_copy in test_cases:
         move_T = Transformer_predict( A_copy, B_copy,model1)
 
-        # 保证解释器不优化未使用的move_GA
+        # 保证解释器不优化未使用的move_T
         black_hole(move_T)
     end_time_t = time.perf_counter()
 
@@ -1367,9 +1302,8 @@ def execution_time():
 
     print("\n--- Comparison Complete ---")
 
-    print(f"Total time for Transformer+GA:      {total_time_transformer_P_GA:.6f} seconds")
-    print(f"Total time for GA: {total_time_GA:.6f} seconds")
-    print(f"Total time for Transformer:      {total_time_Transformer:.6f} seconds")
+    print(f"Total time for Transformer (batch): {total_time_transformer_batch:.6f} seconds")
+    print(f"Total time for Transformer (serial): {total_time_Transformer:.6f} seconds")
     print(f"Total time for recursive_Strategy: {total_time_recursive:.6f} seconds")
 
 

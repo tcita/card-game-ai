@@ -3,7 +3,7 @@
 
 关键修正：
   1. 测试集：每轮 deal_cards_tool() 均匀抽取新手牌，绝不使用存储的生成数据
-     （data_GA_skip.json / permutation_dataset.json 等继承生成器标签偏见，(2,1,0)=0%）
+     （旧生成器数据继承标签偏见，(2,1,0)=0%）
   2. 真值：每轮 recursive_StrategyAndScore 现算真 max_score（暴力递归）
   3. 主指标：tie-aware 准确率（预测策略实际得分 == max_score 占比，平局顺序也算对）
      + 归一化得分 achieved/true + 平均偏差 + MSE
@@ -14,7 +14,7 @@
 
 用法：
   python two_model_comparing.py [model1_path] [model2_path] [--preset1 v1] [--preset2 v2]
-      [--rounds 2000] [--decomp 400] [--plot out.png] [--ga]
+      [--rounds 2000] [--decomp 400] [--plot out.png]
 """
 import argparse
 import itertools
@@ -43,7 +43,7 @@ ARCH_PRESETS = {
 }
 
 
-def make_predictor(model_path, preset, input_dim=7, canonicalize=None, pos_cls=False):
+def make_predictor(model_path, preset, input_dim=6, canonicalize=None, pos_cls=False):
     """从模型文件构造 (A,B) -> moves 的预测函数。
     canonicalize: None=跟随全局 _T.canonicalize_inference；True/False=强制开关。
     pos_cls: 模型是否用 pos 分类头（影响解码）。"""
@@ -81,18 +81,6 @@ def make_predictor(model_path, preset, input_dim=7, canonicalize=None, pos_cls=F
 
     return predict
 
-
-def make_ga_predictor(genome_path):
-    """构造 GA 预测函数（可选）。"""
-    from AI_algorithm.GA import GA_Strategy
-    from AI_algorithm.tool.tool import load_best_genome
-
-    genome = load_best_genome(genome_path)
-
-    def predict(A, B):
-        return GA_Strategy(genome, A, B)
-
-    return predict
 
 
 def best_score_with_order(A, B, order):
@@ -275,22 +263,17 @@ def main():
                     default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
     ap.add_argument("--preset1", default="v1")
     ap.add_argument("--preset2", default="v2")
-    ap.add_argument("--dim1", type=int, default=7, help="模型1输入特征维度（旧模型6，新特征7）")
-    ap.add_argument("--dim2", type=int, default=7, help="模型2输入特征维度（旧模型6，新特征7）")
-    ap.add_argument("--future-score", action="store_true",
-                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
+    ap.add_argument("--dim1", type=int, default=6, help="模型1输入特征维度")
+    ap.add_argument("--dim2", type=int, default=6, help="模型2输入特征维度")
     ap.add_argument("--canonicalize1", action="store_true",
                     help="模型1推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
     ap.add_argument("--canonicalize2", action="store_true",
                     help="模型2推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
     ap.add_argument("--rounds", type=int, default=2000)
     ap.add_argument("--decomp", type=int, default=400)
-    ap.add_argument("--ga", action="store_true", help="额外加入 GA 对比")
     ap.add_argument("--plot", nargs="?", const="compare.png", default=None, help="保存对比图")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
-
-    _T.use_future_score = args.future_score
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -315,14 +298,6 @@ def main():
                       f"{', canon' if args.canonicalize2 else ''})")
     else:
         print(f"[skip] 模型不存在: {args.model2}")
-
-    if args.ga:
-        genome = os.path.join(PROJECT, "trained", "best_genome.pkl")
-        if os.path.exists(genome):
-            model_fns.append(make_ga_predictor(genome))
-            labels.append("GA (best_genome)")
-        else:
-            print(f"[skip] GA 基因组不存在: {genome}")
 
     if not model_fns:
         print("没有可评测的模型")

@@ -1,7 +1,7 @@
 import unittest
 
 
-from AI_algorithm.tool.tool import simulate_insertion_tool, load_best_genome
+from AI_algorithm.tool.tool import simulate_insertion_tool
 
 
 class TestSimulateInsertion(unittest.TestCase):

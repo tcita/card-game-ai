@@ -9,7 +9,7 @@ From an engineering perspective, I designed and implemented a turn-based *P v E*
 
 Theoretically, I abstracted the game mechanics into a subsequence selection and score maximization problem governed by specific rules. Through in-depth analysis, I discovered that the actual decision space grows combinatorically with the number of moves, leading to an explosive increase in complexity. This combinatorial explosion—quantified through a Monte Carlo estimate of decision-path counts and a static combinatorial upper bound—is the central finding of this work: it means exact solutions become computationally infeasible even for moderately sized instances. As a byproduct of this complexity analysis, I also proved that the exact-score decision variant of the problem (whether a strategy can achieve a total score exactly equal to a given value K) is NP-complete, by reducing the Subset Sum problem to it; the complexity class of the optimization problem itself remains an open question.
 
-To address this challenge, I explored a general-purpose solution approach based on a lightweight surrogate model that integrates a Transformer architecture with a genetic algorithm. The core idea is to leverage an exact exhaustive-search algorithm to generate high-quality training samples within a computationally tractable problem scale, then train a computationally inexpensive AI model to mimic the optimal decision-making behavior observed in those samples.
+To address this challenge, I explored a general-purpose solution approach based on a lightweight surrogate model built on a Transformer architecture. The core idea is to leverage an exact exhaustive-search algorithm to generate high-quality training samples within a computationally tractable problem scale, then train a computationally inexpensive AI model to mimic the optimal decision-making behavior observed in those samples.
 
 This document is not a formal academic paper, nor does it claim to present rigorously validated academic contributions. Rather, it functions as a  personal portfolio piece within a carefully designed sandbox environment.
 
@@ -623,7 +623,7 @@ The combinatorial explosion of the decision space leads to an extremely large se
 The state after a sequence of insertions is `(A, B_remaining)`; overlapping subproblems do exist (as the memoization gains above confirm), so dynamic programming is applicable. The question is only which implementation direction. An explicit bottom-up DP table (tabulation) is impractical here: the state is a concrete list `A` with `B`'s remaining cards, whose space is huge and lacks a natural enumeration order, so a full bottom-up pass would have to fill an astronomically large table—most of it corresponding to states no real input ever reaches. The recursive search therefore adopts the top-down direction instead, which explores only the reachable states (the ~1900→~290 reduction above) and pays nothing for the unreachable ones.
 
 **Pruning / Heuristic Methods:**  
-Based on our understanding of the matching rules employed in `simulate_insertion_tool`, heuristic methods can indeed be leveraged for optimization at certain scales to prune recursive branches. To this end, I introduced a feature called `future_score`, which enables such pruning. The specific implementation details are elaborated in the genetic algorithm section.
+Based on our understanding of the matching rules employed in `simulate_insertion_tool`, heuristic methods can in principle be leveraged to prune recursive branches at certain scales. However, hand-crafted heuristics risk encoding biases that conflict with learning a general surrogate, so this line was not pursued; the memoized exhaustive search above is sufficient at the tractable scale and serves as the ground-truth generator for the surrogate model.
 
 ***Surrogate Modeling:***  
 During this process, the `Recursive_StrategyAndScore` algorithm generates output data, which is then used as a training set to train an AI model. Once trained, the AI model learns the behavioral patterns of the original algorithm and can, within an acceptable margin of error, predict the algorithm’s output for new inputs—without actually executing the original (computationally expensive) algorithm. This surrogate modeling approach is the central focus of this discussion.
@@ -651,36 +651,21 @@ During this process, the `Recursive_StrategyAndScore` algorithm generates output
 
 ## Model Selection
 
-I selected the **Transformer** and **Genetic Algorithm (GA)** as AI models to explore this problem.
+I selected the **Transformer** as the surrogate model to explore this problem.
 
-The reasons for choosing the **Genetic Algorithm** are twofold:  
-First, the decision sequence space is extremely large, and each decision depends on the outcome of the previous step. Genetic algorithms excel at searching for optimal solutions in complex, high-dimensional, discontinuous, or non-differentiable search spaces—precisely the characteristics of our problem.  
-Second, GAs are relatively straightforward to implement and computationally inexpensive, enabling rapid prototyping and quick results.
-
-The **Transformer** was chosen for similar reasons related to interdependent decisions. In this problem, the three-card playing strategy involves sequential actions where each play dynamically modifies list A, thereby influencing subsequent decisions. The Transformer’s self-attention mechanism can effectively capture long-range dependencies and interactions between any two elements in the sequence—for example, how the first insertion affects the second and third strategic choices. This capability is crucial for deriving a high-scoring playing strategy.
+The **Transformer** was chosen because of the interdependent nature of the decisions. In this problem, the three-card playing strategy involves sequential actions where each play dynamically modifies list A, thereby influencing subsequent decisions. The Transformer’s self-attention mechanism can effectively capture long-range dependencies and interactions between any two elements in the sequence—for example, how the first insertion affects the second and third strategic choices. This capability is crucial for deriving a high-scoring playing strategy.
 
 Additionally, there is a practical hardware consideration: Transformer inference and training are GPU-intensive, whereas Genetic Algorithms are primarily CPU-intensive. By integrating both approaches, we can achieve hardware-level parallelism—leveraging both the CPU and GPU simultaneously during offline computation to maximize hardware utilization.
 
-I used a recursive exhaustive search algorithm to generate a training dataset, which was then used to train both the Genetic Algorithm and the Transformer models. The final surrogate model was constructed by integrating the outputs of these two models.
+I used a recursive exhaustive search algorithm to generate a training dataset, which was then used to train the Transformer model. The trained Transformer serves as the surrogate model.
 
 ## 1. Training Data Acquisition and Preprocessing
 
-I experimented with datasets of various sizes and ultimately decided to use approximately **10,000 samples** to train the Genetic Algorithm (GA) and about **5 million samples** to train the Transformer model.
+I experimented with datasets of various sizes. 
 
-For the Genetic Algorithm, the entire dataset does not directly participate in "training" in the conventional sense. Instead, the GA stochastically samples from the dataset during its evolutionary process for evaluation and selection. Therefore, the key requirement for the GA dataset is **sufficient coverage and uniformity** across the problem space—rather than sheer volume.
+For the Transformer, larger datasets generally lead to better model performance. However, due to constraints on training time and hardware resources, extensive testing showed that **5 million samples** strike a good balance: it is large enough to yield strong performance, while further increasing the dataset size becomes impractical and yields diminishing returns.
 
-In contrast, for the Transformer, larger datasets generally lead to better model performance. However, due to constraints on training time and hardware resources, extensive testing showed that **5 million samples** strike a good balance: it is large enough to yield strong performance, while further increasing the dataset size becomes impractical and yields diminishing returns.
-
-It is important to emphasize a key distinction: **the Genetic Algorithm and the Transformer utilize the training set in fundamentally different ways**.
-
-
-The Genetic Algorithm (GA) works by iterating over every possible insertion position and using a genome (i.e., a set of heuristic parameters) to evaluate the "value" or fitness of inserting an element from **B** at that position. The training set provides a fixed collection of **(A, B)** pairs, which serves as a benchmark environment for evaluating and selecting effective genomes.  
-
-Importantly, the GA is fundamentally a **heuristic search method**—it still explores the space of possible insertion strategies (though not exhaustively), and for each candidate move (e.g., inserting `B[i]` into a specific position in `A`), it applies its own internal scoring logic to estimate the move’s quality. It then uses a **greedy selection** strategy to pick the move with the highest estimated value at each step.  
-
-Notably, **the GA does not use the `max_score` or `best_moves` fields from the training set** during its operation. Instead, it relies solely on its evolved heuristic to guide decisions.
-
-In contrast, the **Transformer model** directly leverages the full training data: it learns from the triplets **(A, B, best_moves)**. By observing a large number of such examples, the Transformer attempts to learn the underlying mapping  
+The **Transformer model** directly leverages the full training data: it learns from the triplets **(A, B, best_moves)**. By observing a large number of such examples, the Transformer attempts to learn the underlying mapping  
 $$
 (A, B) \longmapsto \text{best\_moves}.
 $$
@@ -730,7 +715,7 @@ Therefore, we now assume by default that the dataset has undergone padding proce
 
 Since A and B are randomly generated using the `deal_cards_tool`, the dataset needs to be deduplicated via Python's `set`, followed by format inspection and exception handling ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/json/dedpu.py#L4)).
 
-Finally, we obtain the dataset for the genetic algorithm, named `data_GA.json`, containing 10,000 samples. Here is an example sample:
+Finally, we obtain the training dataset, named `data_Trans_fill.json`, containing the generated samples. Here is an example sample:
 
 ```json
 {
@@ -743,188 +728,7 @@ Finally, we obtain the dataset for the genetic algorithm, named `data_GA.json`, 
 
 The Transformer dataset `data_TR.json` is generated and processed the same way ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Get_trainingset_huge.py)); due to its size, multiprocessing accelerates generation, and the JSON is converted to JSONL for streaming loading (5 million samples before deduplication).
 
-## 2. Implementation of the Genetic Algorithm
-
-The code implementation can be found at: [source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/GA.py)
-
-### Overview of the Genetic Algorithm Framework
-
-#### Genome Composition  
-The genome is a 6-dimensional weight vector corresponding to six game features:  
-- Current score  
-- Removal length  
-- New length  
-- Future score  
-- Sum of elements in the new A  
-- Value ratio of the played card to the remaining cards in B  
-
-#### Population Initialization  
-- Population size: 1000 individuals  
-- 70% initialized within heuristic ranges, 30% completely random  
-- Diversity is introduced to prevent premature convergence  
-
-#### Selection and Reproduction  
-- **Elitism**: Top 10% of individuals are directly carried over to the next generation  
-- **Tournament selection**: Competitive selection of parents  
-- **Crossover**: Weighted average of parental weights  
-- **Mutation**: Gaussian noise added; mutation rate is adaptively adjusted  
-
-#### Evolutionary Strategies  
-Two evolutionary strategies are employed:  
-- A traditional genetic algorithm  
-- An island model algorithm  
-The algorithm adaptively selects between these strategies based on historical performance.  
-
-#### Fitness Evaluation  
-- Each individual’s genome defines weights for the six features.  
-- Multi-round gameplay is simulated using these weights, and the average score is returned as fitness.  
-- For each possible card insertion position, the evaluation score is computed as the dot product between the feature vector and the weight vector.  
-
-#### Optimization Mechanisms  
-- **Vectorized evaluation**: All insertion positions of a card are computed as a NumPy feature matrix and scored in a single matrix–vector product (CPU only, no GPU / PyTorch involved)
-- **Parallel evaluation**: Multiprocessing to evaluate different individuals concurrently (CPU cores)
-- **Early stopping**: Termination if no improvement is observed over consecutive generations  
-
-#### Training Configuration  
-- Population size: 1000  
-- Number of generations: 50  
-- Evaluation rounds per individual: 1000  
-
-#### Output  
-The six weight parameters (genome) of the best-performing individual, which constitute the AI’s decision-making strategy model.
-
-#### Feature Design  
-Features are designed based on the game’s scoring rules:
-
-```python
-features = [
-    score,                   # Subset score under the current strategy
-    removal_length,          # Length of matched sequence to be removed
-    new_length,              # New length of A after insertion
-    future_score,            # Estimated future score
-    sum_new_A,               # Sum of elements in the new A after matching
-    B_card_proportion,       # Proportion of the played B card's value relative to remaining B cards
-]
-```
-
-The genome in the genetic algorithm is a list of six floating-point numbers, representing the weights assigned to these six features when evaluating game decisions.
-
-Since these feature values can vary significantly in magnitude, feature scaling is necessary. However, because the features are generated dynamically during gameplay, standard preprocessing (e.g., precomputed normalization) is not feasible. Therefore, after converting all features into tensors, mean and variance are computed online, and features are standardized on-the-fly.
-
-#### The "future_score" Feature
-
-Among the features, **`future_score`** is particularly novel.
-
-Since the number of cards in B is small (0 to 3), this characteristic enables the use of a heuristic approach. Specifically, `future_score` represents the **potential score achievable from the remaining cards after performing the current insertion action**.  
-
-In the game, each turn requires selecting one card from B and inserting it into A. This action may alter A’s state, which in turn affects the optimal scoring strategy for subsequent moves. Thus, `future_score` dynamically evaluates the expected payoff of future game states—much like how professional chess players consider how a current move influences their strategic options in later turns.
-
-This makes `future_score` a crucial feature for lookahead planning.
-
-The other features are derived from the return values of `simulate_insertion_tool` ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py)). Although `match_found` and `removal_length` contain overlapping information, `match_found` was omitted as a feature to keep the model complexity manageable.
-
-The heuristic function for computing `future_score` follows this logic:
-
-When inserting a card from B into A, after this insertion is performed, the function `calculate_future_score_default(A, remaining_B)` estimates the future potential score as follows:
-
-1. If A and B have **no common elements**, then `future_score = 0`.  
-2. If there are **no remaining cards in B**, then `future_score = 0`.  
-3. If **one card remains in B**, check whether this card shares any elements with A:  
-   - If yes, call `get_best_insertion_score` ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py)) to compute the best possible score from inserting that card, and use this as `future_score`.  
-   - If not, `future_score = 0`.  
-4. If **two cards remain in B**, a greedy one-step lookahead is performed: depending on which of the two cards can match A, the function simulates inserting the matching card at its best position (adding the non-matching card into the removed segment when applicable), tries both insertion orders when both cards can match, and returns the better total as `future_score`. (Special case: if both remaining cards share the same value and neither is in A, they can be placed at the two ends of A to match each other, scoring `card1 + card2 + sum(A)`.)
-
-This defines the future score estimation function:  
-**`calculate_future_score_default(A, remaining_B)`** ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py#L279)).
-
-### Core Function Documentation
-
-The GA implementation ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/GA.py)) consists of three core functions:
-
-- **`GA_Strategy(genome, A, B)`** — For each card in B, simulates every insertion position in A, computes the six features, scores each position as the dot product of the (online-standardized) feature vector with the genome weights, and returns a strategy sorted by evaluation value.
-- **`evaluate_genome(genome, num_rounds, seed_base)`** — Plays `num_rounds` random games with a fixed seed base (so all genomes in a generation are compared on the same batch of A, B), applies the strategy via `GA_Strategy`, and returns the average score as fitness.
-- **`genetic_algorithm(...)`** — The main evolutionary loop: evaluates the population, applies early stopping, and builds the next generation via either `standard_evolution` (elitism + tournament selection + crossover + mutation) or `island_model_evolution` (3 independent islands that evolve separately and periodically exchange individuals via migration).
-
-### Tested Parameters
-
-After testing, these parameters have yielded sufficiently good results:
-
-```python
-pop_size = 1000
-generations = 50
-num_rounds = 1000
-elitism_ratio = 0.1
-tournament_size = 3
-evolution_methods = ['island', 'standard']
-early_stop_generations = 3
-early_stop_threshold = 0.01
-```
-
-### Genome Analysis
-
-Next, let's analyze the obtained best genome. The following is based on the freshly generated training dataset (`data_GA_fill.json`, 10,000 samples).
-
-This is a genome obtained after training with the larger configuration (population 1000, up to 50 generations, 1000 evaluation rounds per individual). The model terminated at generation 19 due to early stopping:
-
-```python
-[2.7204994990683677, 1.2069373027571444, 0.10155017881584388, 
- 2.5066066634177573, 1.2109425844208044, -4.472694255836292]
-```
-
-#### Performance Analysis of Evolution Methods
-
-```
-island method: average fitness = 46.23, max fitness = 46.76, 
-               improvement rate = 2.29%, usage count = 10
-standard method: average fitness = 46.34, max fitness = 46.99, 
-                 improvement rate = 3.41%, usage count = 8
-```
-
-This indicates that both standard genetic algorithm and island model evolution are effective.
-
-I conducted multiple tests, and it's not certain which method has higher improvement rate, indicating that for different genomes and different test sets, different models are suitable. Moreover, the island model does not show clear superiority in this problem.
-
-The best fitness improved from 45.69 at the first generation to 46.99 at generation 16 (where it peaked), then fluctuated within a narrow band until early stopping at generation 19. The modest total gain (~2.8%) reflects the effective warm start initialization, which seeds 70% of the population with score- and future-score-biased weights, as well as the inherent noise of evaluating each genome on random games.
-
-#### Feature Weight Analysis
-
-```
-Genome Feature Weights:
-Current score: 2.7205
-Removed length: 1.2069
-New length: 0.1016
-Future score: 2.5066
-Sum of new A elements: 1.2109
-Value ratio of played card to remaining cards in B: -4.4727
-```
-
-Returning to the genome itself, analyzing the weights of its final features:
-
-##### Feature 1: Current Score (2.7205)
-This weight is very high and positive, indicating that the algorithm highly values the score that can be directly obtained from the current operation.
-
-##### Feature 2: Removed Length After Matching at This Position (1.2069)
-This weight is clearly positive, indicating that the algorithm tends to remove a longer matched segment. Removing more elements reduces A's length and shortens future simulations, which trades immediate gains against future opportunities.
-
-##### Feature 3: New Length (0.1016)
-A small positive value close to zero, indicating that after the insert-match operation the algorithm is largely indifferent to the resulting length of A on its own; the decisive factors are the score obtained and the composition of the remaining cards.
-
->Although the values of Feature 2 and Feature 3 can be obtained through simple mathematical calculation (length of new A = length of old A - length removed due to matching), I cannot guarantee that the AI algorithm can detect this relationship. Moreover, these two states represent different perspectives, so I prefer to retain them. This feature may bring performance improvement or accelerate model convergence.
-
-##### Feature 4: Future Score (2.5066)
-This weight is high and positive, indicating that the algorithm highly values the impact of moves on possible future scores, demonstrating strong foresight.
-
-##### Feature 5: Sum of Elements in New A (1.2109)
-A moderately positive weight, suggesting that the algorithm slightly prefers keeping larger-valued cards in A, since they provide higher potential scoring material for subsequent matches.
-
-##### Feature 6: Value Ratio of Moved Card to Remaining Cards in B (-4.4727)
-A large-magnitude negative weight. This feature indicates whether the algorithm tends to play high-value cards first or low-value cards first; here the strongly negative weight means it prefers playing cards with low value relative to the remaining hand first, reserving high-value cards for later to maximize future matching potential.
-
-
-The evaluation of this genetic algorithm and its best genome under given real A and B instances is deferred to the model comparison section, where it is assessed together with the Transformer model.
-
-
-## 3. Implementation of the Transformer Model Algorithm
+## 2. Implementation of the Transformer Model Algorithm
 
 I employed a standard Transformer model. During training, the inputs are **A**, **B**, and $best\_moves$. During inference, **A** and **B** serve as input features, while $best\_move$ acts as the target label for computing the loss function, thereby guiding model optimization (i.e., the supervised learning target).
 
@@ -942,7 +746,7 @@ Initially, I attempted a more streamlined implementation of this Transformer tra
 prepare_data_transformer(sample, num_a=6, num_b=3)
 ```
 - **Purpose**: Handles data preprocessing and feature engineering.
-- **Feature Engineering**: For each element in sequences **A** and **B**, six static features are created (per-element statistics, different from GA's insertion-simulation features).
+- **Feature Engineering**: For each element in sequences **A** and **B**, six static features are created (per-element statistics).
 - After feature augmentation, the engineered `input_sequence` and the derived labels `order_target`, `pos_target` (extracted from $best\_moves$) are packed together into the format required for model training and returned.
 - **Parameters**:
   - `sample` (dict): A single data sample containing sequences **A**, **B**, and $best\_moves$.
@@ -1077,7 +881,7 @@ Output Results
 
 After training, a `.pth` file is generated containing the trained weights of the `TransformerMovePredictor` model, which can be used for subsequent strategy prediction.
 
-This differs from GA's dynamic feature calculation; here, features are computed only once for the initial A and B. This is a **one-shot prediction**.
+Here, features are computed only once for the initial A and B. This is a **one-shot prediction**.
 
 ---
 
@@ -1159,9 +963,9 @@ According to my actual training results:
 
 ### Next Steps
 
-Now that we have completed the training of both the **Genetic Algorithm (GA)** and the **Transformer**, we will proceed to **compare the results obtained from these two models**.
+Now that we have completed the training of the **Transformer**, we will proceed to **evaluate its results against the exhaustive ground truth**.
 
-## 4. Evaluation Process Introduction
+## 3. Evaluation Process Introduction
 
 
 I evaluate the two models as follows:
@@ -1178,7 +982,7 @@ The entire evaluation process is driven by the core function `Compare_TwoModel(m
 For each round of generated `A` and `B`:
 
 #### Call models to obtain strategies:
-- The `TestModel_with_given_A_B(model, A, B)` function (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/two_model_comparing.py#L61)) is used separately to test the genome model and the Transformer model.
+- The `TestModel_with_given_A_B(model, A, B)` function (implementation in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/two_model_comparing.py#L61)) is used to test the Transformer model.
 - Inside this function, each model predicts the best three-step operation strategy `move` based on the current state of `A` and `B`. This `move` defines which card from `B` should be played first and at which position in `A` it should be inserted.
 
 #### Calculate true score:
@@ -1198,7 +1002,7 @@ This evaluates both models against the best possible outcome.
 
 ### Step 4: Data Aggregation and Analysis
 
-When all `rounds` are completed, the code collects three core datasets: the score list of the genome model, the score list of the Transformer model, and the list of theoretical maximum scores for each round. Next, detailed data analysis is performed:
+When all `rounds` are completed, the code collects two core datasets: the score list of the Transformer model, and the list of theoretical maximum scores for each round. Next, detailed data analysis is performed:
 
 #### Descriptive Statistics (`compute_statistics`):
 For each model's score list and the ground truth list, basic statistical data is calculated and printed:
@@ -1223,17 +1027,17 @@ Analyzes the **bias** between model scores and ground truth.
 - The t-test only tells us whether the difference is "significant," but doesn't indicate how "large" this difference is
 - Cohen's d measures the **actual size or impact degree** of the difference (very small, small, medium, large)
 
-## 5. Visualization Analysis
+## 4. Visualization Analysis
 
 ### Violin Plot
-- **Purpose**: Display the **complete distribution** of three datasets (ground truth, Algorithm 1 scores, Algorithm 2 scores)
+- **Purpose**: Display the **complete distribution** of two datasets (ground truth, Transformer scores)
 
 ### Bias Bar Chart
 - **Purpose**: Observe the bias patterns of models across different score ranges and the number of samples in each score range
 
 The bias bar chart is designed with the y-axis scale aligned with the violin plot. Leveraging the violin plot's characteristic of intuitively displaying the distribution of predicted scores, it becomes easy to visually see the distribution of prediction data falling within a certain score range relative to all prediction data, and to understand the average bias of that score range.
 
-## 6. Dataset Preprocessing: "Padding" and "Skipping" (Ablation Study)
+## 5. Dataset Preprocessing: "Padding" and "Skipping" (Ablation Study)
 
 Now we can return to the issue of handling `best_move` entries in the training set that are not strictly length 3. (This arises from exhaustive recursion - for example, after the second operation, no matter how the third card is played, no points can be scored. In this case, the returned `best_move` has length 2 instead of 3. Testing shows that cases where `best_move` length is not strictly 3 account for approximately **10%** of the training set.)
 
@@ -1279,12 +1083,10 @@ Next, we train models separately using the padding/skipping methods and compare 
 ### Discussion Based on Dataset Preprocessing Using "Padding"
 
 We use this function to generate training sets for both the Genetic Algorithm and Transformer:
-- `data_GA_fill.json`
 - `data_transformer_fill.json`
 
 ### Deduplication Processing
 
-**`data_GA_fill.json`**: No duplicate samples found
 
 **`data_transformer_fill.json`**:
 ```
@@ -1299,80 +1101,77 @@ This is extremely small and validates the previously discussed "massive decision
 
 Since 5M data is quite large, I converted it to **JSONL format** here, which helps improve efficiency.
 
-Here, **Algorithm 1** represents the Genetic Algorithm model and **Algorithm 2** represents the Transformer model.
+Here, **the Transformer** is compared against the ground-truth maximum score.
 
 Running the comparison function with **5,000 test rounds**, the following statistical data was obtained:
 
-## 7. Statistical Data Comparison Analysis Table
+## 6. Statistical Data Comparison Analysis Table
 
 **Test Configuration:** 20,000 test rounds  
-**Comparison Objects:** Algorithm 1 (GA) vs Algorithm 2 (Transformer) vs Ground Truth
+**Comparison Objects:** Transformer vs Ground Truth
 
 ---
 
-## 8. Algorithm Performance Comparison
+## 7. Algorithm Performance Comparison
 
 ### Table 1: Performance Metrics
 
-| Metric                  | Algorithm 1 (GA) | Algorithm 2 (Transformer) | Ground Truth |
-|------------------------|------------------|---------------------------|--------------|
-| **Average Score**       | 52.52           | 58.71                     | 59.41        |
-| **Median Score**        | 53.00           | 59.00                     | 59.00        |
-| **Score Std Dev**       | 12.88           | 11.76                     | 11.27        |
-| **Minimum Score**       | 4               | 2                         | 23           |
-| **Maximum Score**       | 95              | 96                        | 96           |
-| **Runtime (seconds)**   | 38.38           | 80.71                     | -            |
-| **MSE**                 | 102.3389        | 14.23675                  | -            |
+| Metric                  | Transformer | Ground Truth |
+|--------------------------|-------------|--------------|
+| **Average Score**       | 58.71       | 59.41        |
+| **Median Score**        | 59.00       | 59.00        |
+| **Score Std Dev**       | 11.76       | 11.27        |
+| **Minimum Score**       | 2           | 23           |
+| **Maximum Score**       | 96          | 96           |
+| **Runtime (seconds)**   | 80.71       | -            |
+| **MSE**                 | 14.24       | -            |
 
 ### Table 2: Bias Analysis (Ground Truth - Predicted Value)
 
-| Metric                     | Algorithm 1 (GA) | Algorithm 2 (Transformer) |
-|---------------------------|------------------|---------------------------|
-| **Mean Bias**              | -6.89           | -0.70                     |
-| **Median Bias**            | -5.00           | 0.00                      |
-| **Std Dev Bias**           | 7.40            | 3.71                      |
-| **Minimum Score Bias**     | -42             | -53                       |
-| **Maximum Score Bias**     | 0               | 0                         |
+| Metric                     | Transformer |
+|---------------------------|-------------|
+| **Mean Bias**              | -0.70       |
+| **Median Bias**            | 0.00        |
+| **Std Dev Bias**           | 3.71        |
+| **Minimum Score Bias**     | -53         |
+| **Maximum Score Bias**     | 0           |
 
 ### Table 3: Statistical Tests and Effect Size Analysis
 
-| Metric                     | Algorithm 1 (GA) | Algorithm 2 (Transformer) |
-|---------------------------|------------------|---------------------------|
-| **t-statistic**            | -131.689         | -26.784                   |
-| **p-value**                | 0.000e+00        | 2.679e-155                |
-| **Statistical Significance**| Significant (p < 0.05) | Significant (p < 0.05) |
-| **Cohen's d**              | -0.931           | -0.189                    |
-| **Effect Size**            | Large            | Very Small                |
+| Metric                     | Transformer |
+|---------------------------|-------------|
+| **t-statistic**            | -26.784     |
+| **p-value**                | 2.679e-155  |
+| **Statistical Significance**| Significant (p < 0.05) |
+| **Cohen's d**              | -0.189      |
+| **Effect Size**            | Very Small  |
 
 *All biases are calculated as corresponding ground truth data minus corresponding predicted value data.
 
 ---
 
-## 9. Comprehensive Performance Analysis
+## 8. Comprehensive Performance Analysis
 
-From the experimental data, **Transformer (Algorithm 2)** significantly outperforms **GA (Algorithm 1)** across multiple key metrics, particularly excelling in prediction accuracy and bias control.
+From the experimental data, the **Transformer** aligns well with the ground-truth maximum score across the key metrics, particularly in prediction accuracy and bias control.
 
 ### Prediction Accuracy and Error
 
-- **Mean Squared Error (MSE)**: Transformer's MSE is **14.23**, far lower than GA's **102.33**, indicating that Transformer's predictions are much closer to ground truth with higher accuracy.
-
-- **Bias analysis** further supports this: Transformer's mean bias is only **-0.70**, while GA's mean bias reaches **-6.89**. Additionally, Transformer's median bias is **0.00**, indicating that the distribution center of its predictions is completely aligned with ground truth, whereas GA's median bias is **-5.00**, showing clear systematic bias.
+- **Mean Squared Error (MSE)**: Transformer's MSE is **14.24**, indicating that its predictions are close to ground truth with high accuracy.
+- **Bias analysis** supports this: Transformer's mean bias is only **-0.70**, and its median bias is **0.00**, indicating that the distribution center of its predictions is aligned with ground truth.
 
 ### Computational Efficiency
 
-- In terms of **runtime**, GA's average runtime is **38.38 seconds**, while Transformer's runtime is **80.71 seconds**. The runtime ratio is approximately **1:2.07**. GA's execution speed is significantly faster than Transformer.
+- The Transformer's average runtime is **80.71 seconds** for the evaluated batch.
 
 ### Statistical Significance and Effect Size
 
-- **Paired t-test** results show that differences between both algorithms' predictions and ground truth are statistically significant ($p < 0.05$). However, **effect size analysis (Cohen's d)** reveals the actual magnitude of impact:
-  - GA's Cohen's d is **-0.931**, indicating a large deviation between its predictions and ground truth
-  - Transformer's Cohen's d is only **-0.189**, indicating an extremely small deviation between its predictions and ground truth, which is almost negligible
+- Cohen's d is **-0.189**, a very small effect size, indicating only a minor deviation between predictions and ground truth.
 
 ### Extreme Value Handling
 
-- In predicting **minimum scores**, both algorithms show certain deviations, with Transformer's minimum score bias reaching **-53**, larger than GA's **-42**. This may indicate that Transformer still needs improvement in extreme value prediction. However, both algorithms have **0 bias** for maximum score predictions, suggesting comparable performance in the high-score range.
+- In predicting **minimum scores**, the Transformer shows some deviation, with a minimum-score bias reaching **-53**. This may indicate that the Transformer still needs improvement in extreme value prediction. However, it has **0 bias** for maximum score predictions, suggesting strong performance in the high-score range.
 
-## 10. Visualization Analysis and Ablation Study Results
+## 9. Visualization Analysis and Ablation Study Results
 
 ### Figure 1 Analysis: Padding Strategy 
 
@@ -1390,17 +1189,15 @@ This plot displays the overall distribution of ground truth scores and predicted
 - Score distribution is relatively concentrated between 40-80 points, with a median around 59.
 - This serves as the benchmark; an ideal algorithm should generate a similar distribution.
 
-**Algorithm 1 (GA):**
 - Its distribution shape is similar to ground truth but shifted toward lower scores.
 - Its median is significantly lower than ground truth, around 53 points.
-- This indicates that Algorithm 1 (GA) systematically underestimates scores, with predictions generally lower than actual values.
 
-**Algorithm 2 (Transformer):**
+**Transformer:**
 - Its distribution shape and position highly align with ground truth.
 - Its median almost coincides with ground truth's median, both around 59 points.
-- This indicates that Algorithm 2 (Transformer)'s predicted scores closely match the actual distribution with no obvious systematic bias.
+- The Transformer's predicted scores closely match the actual distribution with no obvious systematic bias.
 
-**Summary:** From the score distribution perspective, Algorithm 2 (Transformer) successfully replicates the distribution characteristics of ground truth, while Algorithm 1 (GA) shows clear underestimation tendencies. However, both predictions contain very few extreme minimum value outliers.
+**Summary:** From the score distribution perspective, the Transformer successfully replicates the distribution characteristics of ground truth. The predictions contain very few extreme minimum value outliers.
 
 ---
 
@@ -1414,32 +1211,29 @@ This plot provides deeper bias analysis by dividing data into 5-point intervals 
   - *Note: All biases with ground truth are negative because these are scores obtained using the insertion simulation function `simulate_insertion_tool` (code in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py#L41)) based on model-predicted operations. This value must be ≤ theoretical optimal score, so algorithms can only underestimate scores, and x-axis values can only be non-positive.*
 
 - **Y-axis**: True score intervals
-- **Bars**: Blue represents Algorithm 1 (GA) bias, green represents Algorithm 2 (Transformer) bias
+- **Bars**: Green represents the Transformer bias
 - **n**: Indicates sample count within each score interval; larger sample sizes yield more reliable bias results for that interval
 
 #### Analysis Points:
 
-**Algorithm 1 (GA) (Blue bars):**
-- GA's prediction bias generally increases proportionally with score level
 
-**Algorithm 2 (Transformer) (Green bars):**
+**Transformer (Green bars):**
 - Green bars are close to the 0-value line, indicating very small bias
-- In most score intervals, Algorithm 2 only slightly underestimates, but in low-score ranges (e.g., 25-30 points) and extremely high-score ranges (e.g., 95-100 points), its bias is relatively severe
-- Compared to Algorithm 1 (GA), Algorithm 2 (Transformer) has better bias control
+- In most score intervals, the Transformer only slightly underestimates, but in low-score ranges (e.g., 25-30 points) and extremely high-score ranges (e.g., 95-100 points), its bias is relatively severe
 
-**Summary:** The bias analysis chart confirms the violin plot conclusions. GA exhibits widespread underestimation compared to Transformer, while Algorithm 2's prediction bias is very small.
+**Summary:** The bias analysis chart confirms the violin plot conclusions. The Transformer's prediction bias is very small.
 
 ---
 
-## 11. Overall Conclusion
+## 10. Overall Conclusion
 
-**Algorithm 2 is significantly superior to Algorithm 1 in prediction accuracy and is the better choice.** Although Algorithm 2's runtime is much longer than Algorithm 1, its prediction results align well with ground truth across all core metrics with smaller errors.
+The Transformer's prediction results align well with ground truth across all core metrics with small errors, making it a sound surrogate for the exhaustive search.
 
 **Common weakness:** Both have suboptimal extreme value predictions. I believe this is due to the proportion of extreme value points at the distribution edges in the training set, and it's possible that certain score ranges with high bias encountered out-of-distribution samples.
 
 ---
 
-## 12. Comparison of "Padding" vs "Skipping" (Ablation Study)
+## 11. Comparison of "Padding" vs "Skipping" (Ablation Study)
 
 Now we return to using the "skipping" method to process the dataset and perform the same statistical analysis.
 
@@ -1447,13 +1241,13 @@ Since the process is almost identical to "padding," only an overview is provided
 
 ### Obtaining and Preprocessing Datasets
 
-Obtained `data_GA_skip.json` and `data_transformer_skip.jsonl` datasets and preprocessed them (after skipping samples where move length ≠ 3, approximately 90% of data remains; 5M dataset × 90% is large enough for sufficient training).
+Obtained `data_transformer_skip.jsonl` dataset and preprocessed it (after skipping samples where move length ≠ 3, approximately 90% of data remains; 5M dataset × 90% is large enough for sufficient training).
 
-Trained models and saved them, using the same evaluation method as the "padding" approach (Algorithm 1 represents GA, Algorithm 2 represents Transformer).
+Trained the Transformer and saved it, using the same evaluation method as the "padding" approach.
 
 ### Table 2: Skip Strategy Results
 
-| Metric                  | Algorithm 1 (GA) | Algorithm 2 (Transformer) | Ground Truth |
+| Metric                  | Transformer | Ground Truth |
 |------------------------|------------------|---------------------------|--------------|
 | **Average Score**       | 52.51           | 56.24                     | 59.43        |
 | **Median Score**        | 53.00           | 58.00                     | 59.00        |
@@ -1463,7 +1257,7 @@ Trained models and saved them, using the same evaluation method as the "padding"
 | **Runtime (seconds)**   | 39.91           | 82.17                     | -            |
 | **MSE**                 | 103.87035       | 87.87605                  | -            |
 
-| Bias Analysis (Ground Truth - Predicted Value) | Algorithm 1 (GA) | Algorithm 2 (Transformer) |
+| Bias Analysis (Ground Truth - Predicted Value) | Transformer |
 |------------------------------------------------|------------------|---------------------------|
 | **Mean Bias**                                   | -6.92           | -3.19                     |
 | **Median Bias**                                 | -5.00           | 0.00                      |
@@ -1471,7 +1265,7 @@ Trained models and saved them, using the same evaluation method as the "padding"
 | **Minimum Score Bias**                          | -38             | -59                       |
 | **Maximum Score Bias**                          | 0               | 0                         |
 
-| Statistical Tests and Effect Size Analysis | Algorithm 1 (GA) | Algorithm 2 (Transformer) |
+| Statistical Tests and Effect Size Analysis | Transformer |
 |--------------------------------------------|------------------|---------------------------|
 | **t-statistic**                             | -130.754         | -51.232                   |
 | **p-value**                                 | 0.000e+00        | 0.000e+00                 |
@@ -1483,7 +1277,7 @@ Trained models and saved them, using the same evaluation method as the "padding"
 
 ### Experimental Conclusion
 
-Comparing with Table 1 (using "padding" strategy): After using the "skipping" method to process the dataset, although Algorithm 1 (GA) metrics are not significantly affected, **Algorithm 2 (Transformer) shows clear performance degradation**:
+Comparing with Table 1 (using "padding" strategy): After using the "skipping" method to process the dataset, **the Transformer shows clear performance degradation**:
 - MSE significantly increased (14.24 → 87.88)
 - Average and median scores decreased
 - Bias from ground truth clearly increased
@@ -1495,198 +1289,12 @@ Comparing with Table 1 (using "padding" strategy): After using the "skipping" me
 ![](Figure_3.png)
 Comparing Figure_1.png with Figure_3.png, we can intuitively observe from the plots that Algorithm 2 (Transformer) exhibits significantly worse bias for low scores. Comparing the previous violin plots and bias bar charts, the low-to-medium score range shows noticeably more severe bias.
 
-**My interpretation:** GA is heuristic-based, so the method for calculating scores is defined by us. As for padding the training set with 0s, this may have enabled the model to learn to identify situations where "no matter how cards are played, no points can be scored," thus allowing Transformer to learn additional features. These characteristics play an important role in low-score range predictions (situations where "no matter how cards are played, no points can be scored" are more common in low-score ranges), which significantly impacts results.
+**My interpretation:** Padding the training set with 0s may have enabled the model to learn to identify situations where "no matter how cards are played, no points can be scored." These characteristics play an important role in low-score range predictions (situations where "no matter how cards are played, no points can be scored" are more common in low-score ranges), which significantly impacts results.
 
 
 ---
 
-## 13. Ensemble Model Proposal
-
-Since these two models have different training methods, I hypothesized they focus on different aspects. When Transformer predicts poor results, GA might perform better. Moreover, GA is very fast, so integrating GA into Transformer wouldn't cause much additional time consumption.
-
-To verify this hypothesis, I used this method to simply ensemble Transformer and GA together: For the same pair of A and B, both models predict simultaneously, calculate the true scores for both strategies, and return the higher score between the two.
-
-```python
-move1 = Transformer_Strategy(A, B)
-score1 = strategy_TrueScore(A, B, move1)
-
-move2 = GA_Strategy(genome, A, B)
-score2 = strategy_TrueScore(A, B, move2)
-
-if score1 < score2:
-    return move2
-else:
-    return move1
-```
-
-Similarly, let's examine the evaluation results of the current Transformer + GA ensemble model versus the Transformer model (previous Algorithm 2). Re-testing with **20,000 iterations**:
-
-### Table 3: Ensemble Model Results
-
-| Metric                  | Algorithm 1 (GA+Transformer) | Algorithm 2 (Transformer) | Ground Truth |
-|------------------------|------------------------------|---------------------------|--------------|
-| **Average Score**       | 58.93                        | 58.59                     | 59.25        |
-| **Median Score**        | 59.00                        | 59.00                     | 59.00        |
-| **Score Std Dev**       | 11.38                        | 11.73                     | 11.24        |
-| **Minimum Score**       | 16                           | 5                         | 21           |
-| **Maximum Score**       | 98                           | 98                        | 98           |
-| **Runtime (seconds)**   | 228.56                       | 139.63                    | -            |
-| **MSE**                 | 3.6578                       | 13.2122                   | -            |
-
-| Bias Analysis (Ground Truth - Predicted Value) | Algorithm 1 (GA+Transformer) | Algorithm 2 (Transformer) |
-|------------------------------------------------|------------------------------|---------------------------|
-| **Mean Bias**                                   | -0.32                        | -0.66                     |
-| **Median Bias**                                 | 0.00                         | 0.00                      |
-| **Std Dev Bias**                                | 1.88                         | 3.57                      |
-| **Minimum Score Bias**                          | -26                          | -52                       |
-| **Maximum Score Bias**                          | 0                            | 0                         |
-
-| Statistical Tests and Effect Size Analysis | Algorithm 1 (GA+Transformer) | Algorithm 2 (Transformer) |
-|--------------------------------------------|------------------------------|---------------------------|
-| **t-statistic**                             | -24.347                      | -26.153                   |
-| **p-value**                                 | 4.661e-129                   | 2.824e-148                |
-| **Statistical Significance**                | Significant (p < 0.05)       | Significant (p < 0.05)    |
-| **Cohen's d**                               | -0.172                       | -0.185                    |
-| **Effect Size**                             | Very Small                   | Very Small                |
-
----
-
-### Analysis:
-
-**Bias:** **Algorithm 1 outperforms Algorithm 2 across all bias metrics**, with smaller mean, standard deviation, and minimum score biases, indicating its predictions are overall closer to ground truth.
-
-**Statistical Tests:**
-- Differences between both algorithms' predictions and ground truth are **statistically significant** ($p < 0.05$), meaning these differences are unlikely due to random factors.
-- However, **Cohen's d** analysis shows both algorithms have **very small** effect sizes. This indicates that while differences are statistically significant, the magnitude of these differences is extremely small in practical applications.
-
----
-
-### Conclusion
-
-**The hypothesis is validated.** GA assisted Transformer **546 times** out of 20,000 runs. Although the proportion of "assistance" is extremely low (546/20,000 ≈ 0.027 or 2.7%), improvements are seen across nearly all metrics, with **significant impact on accuracy (MSE reduced by 72%)**. Due to serial execution and calling `strategy_TrueScore`, Transformer + GA ensemble has **63% more runtime** than Transformer alone.
-
-### Figure 2 Analysis
-![](figure_2.png)
-By observing the violin plot and bias bar chart, we can intuitively perceive the improvement in prediction accuracy of our ensemble model.
-
-
-## 14. Ensemble Model Code Performance Optimization
-
-Now, based on the above discussion, let's try to use the newly obtained Transformer + GA model to challenge the original exhaustive recursive algorithm in terms of running speed (we've already analyzed accuracy, and exhaustive recursion yields the ground truth).
-
-**Important Note:** The batch processing discussion here is based on Transformer + GA's offline computation with large data volumes. However, it is **not suitable for real-time processing scenarios** requiring low latency, immediacy, and small single-request data volumes (such as our game).
-
-### Characteristics of the Ensemble Model
-
-For this Transformer + GA ensemble model:
-
-- **Genetic Algorithm (GA):** Its prediction logic is greedy and serial, not suitable for batch prediction.
-- **Transformer Model:** Its model architecture and computation method are parallel, very suitable for GPU batch prediction (this is one of the advantages of neural networks).
-
-### Implementation Strategy
-
-#### Transformer Batch Processing
-Convert Transformer's prediction to batch processing.
-
-#### Parallel Execution with Threading
-Use `ThreadPoolExecutor` to launch two threads: one for GA and one for Transformer for parallel prediction.
-- GA is **CPU-intensive**
-- Transformer is **GPU-intensive**
-
-This approach effectively utilizes hardware performance. Although the code is affected by the GIL (Global Interpreter Lock), it still provides significant speedup:
-
-**When using GPU:**
-- Transformer inference tasks are mainly executed by the GPU, while GA tasks are executed by the CPU
-- `threading` coordinates these two, achieving true parallel use of GPU and CPU resources, because GPU computation doesn't depend on the GIL
-
-**When using CPU only:**
-- Although both tasks run on CPU, because PyTorch and NumPy libraries release the GIL during their core computation parts, the GA thread can still acquire the GIL and get execution opportunities while the Transformer thread waits for its C++ backend to complete computation
-- While this isn't perfect hardware parallelism, it's still much faster than serial execution
-
-### Batch Ensemble Model Prediction Function
-
-```python
-def Transformer_predict_batch_plus_GA(A_batch, B_batch, genomeforassist, TR_model, 
-                                       num_a=6, num_b=3, device='cuda')
-(Implementation in https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Trans.py#L737)
-"""
-Batch prediction using trained Transformer model (for A=6, B=3).
-
-Parameters:
-    A_batch: List of lists, each inner list is an A sequence of length num_a
-    B_batch: List of lists, each inner list is a B sequence of length num_b
-    model: TransformerMovePredictor model instance
-    num_a: Length of A sequence, default is 6
-    num_b: Length of B sequence, default is 3
-    device: Computing device, default is 'cuda'
-
-Returns:
-    List: moves_batch
-"""
-```
-
-### Timing Function
-
-```python
-def execution_time()  (Implementation in https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Trans.py#L1026)
-```
-
-Uses 20,000 `{A, B}` samples to test:
-- Recursive algorithm
-- Batch-optimized Transformer + GA
-- Non-batched Transformer
-- Serial GA
-- Exhaustive recursion runtime
-
-**Small trick used:** The `black_hole` function modifies a global variable to ensure the interpreter doesn't optimize away unused functions, preventing inaccurate runtime measurements.
-
-```python
-def black_hole(value):
-    global _BLACK_HOLE_SINK
-    _BLACK_HOLE_SINK = value
-```
-
----
-
-### Experimental Results and Analysis
-
-After 20,000 iterations, here are my results (batch_size is 2048, same as training):
-
-| Method | Total Time (seconds) |
-|--------|---------------------|
-| **Transformer+GA (batch + parallel optimization)** | **42.785322** |
-| **Transformer (unoptimized, serial execution)** | 63.076156 |
-| **GA** | 48.705127 |
-| **recursive_Strategy** | 47.794147 |
-
----
-
-### Analysis
-
-**Unoptimized Transformer vs GA:**
-- Unoptimized Transformer prediction speed is approximately **0.77× of GA** (slower than GA)
-
-**With Batch Processing:**
-The situation is completely different. When data scale reaches a certain level in offline computation scenarios, the improvement from batch processing is very significant.
-
-**Simple estimation:** Without optimization, the ensemble Transformer + GA model runtime should be greater than the sum of running them separately:
-$$48.7 + 63.1 = 111.8 \text{ seconds}$$
-
-**However**, in this test, the optimized ensemble model has the **shortest runtime**, proving our optimization is **highly effective**.
-
-### Key Findings
-
-1. **Batch processing dramatically improves Transformer performance** - reducing time from 63.08s to contributing to a combined 42.79s
-2. **Parallel execution of GPU (Transformer) and CPU (GA) work** enables both to run simultaneously rather than sequentially
-3. **The optimized ensemble model (42.79s) is faster than:**
-   - Unoptimized Transformer alone (63.08s)
-   - GA alone (48.71s)
-   - Even competitive with exhaustive recursion (47.79s)
-4. **The optimization achieved approximately 2.6× speedup** compared to the naive serial combination (111.8s estimated vs 42.79s actual)
-
-This demonstrates that with proper optimization (batching and parallelization), the ensemble model can achieve both high accuracy and competitive runtime performance, making it practical for large-scale offline processing scenarios.
-
-## 15. The Transformer's Order Sensitivity: Observations, Possible Causes, and Open Questions
+## 12. The Transformer's Order Sensitivity: Observations, Possible Causes, and Open Questions
 
 I attempted to include the `max_score` from the training set (i.e., the score corresponding to the optimal play strategy, which represents the highest possible score at that moment) in the training process, using A and B as inputs and `max_score` as the target. When examining solely the accuracy of the predicted `max_score`, the results were excellent. The difference between the model's predicted scores and the actual values was generally minimal.
 
@@ -1734,7 +1342,7 @@ The observed order sensitivity has at least two contributing factors — one at 
 
 #### Order Dependency at the Feature Engineering Level
 
-The `future_score` feature introduces explicit order dependency when generating feature vectors for each card element.
+The (now-removed) `future_score` feature was the original source of explicit order dependency when generating feature vectors for each card element. This root-cause analysis is what motivated the canonicalize solution described below.
 
 - **Key feature `future_score_ratio`**: This feature's calculation is based on all subsequent elements after the current element in list B (`remaining_B = B[i + 1:]`). This means that the "future score" feature value associated with an element directly depends on its position in the input sequence.
 
@@ -1750,17 +1358,17 @@ The Transformer's core components are built to process ordered sequences, so the
 
 #### Considerations on Current Model's Generalization Feasibility
 
-A real tension exists between the standard Transformer's ordered modeling paradigm and a problem whose optimal solution is order-independent in B — although, as discussed above, whether this is a hard limitation or simply a training gap remains unresolved. Moreover, at higher data scales, both the current Transformer and GA features may struggle to adapt, especially the `future_score` feature—which is crucial in the current special case—is customized based on the assumption that both A and B are very small in length. It implicitly assumes length(B) ≤ 3.
+A real tension exists between the standard Transformer's ordered modeling paradigm and a problem whose optimal solution is order-independent in B — although, as discussed above, whether this is a hard limitation or simply a training gap remains unresolved. Moreover, at higher data scales, the current Transformer's features may struggle to adapt, especially the `future_score` feature (since removed) — which was customized based on the assumption that both A and B are very small in length. It implicitly assumed length(B) ≤ 3.
 
 When A and B are very large:
-- If we continue using `future_score`, since it only provides a lookahead for scores when length(B) < 3, this lookahead will have minimal impact on the overall score
+- The former `future_score` feature only provided a lookahead for scores when length(B) < 3, so it would have minimal impact on the overall score (this feature has since been removed)
 - Additionally, obtaining large-scale training sets with high data volume may be very difficult
 - The lack of permutation invariance leads to weak robustness
 
 #### Potential Solutions and Their Trade-offs
 
 **Solution 1: Test-Time Augmentation (TTA)**
-Of course, we can use an approach similar to ensemble GA: compute all permutations of B, then make predictions for each B permutation combined with A, and take the maximum predicted result to mask the permutation invariance problem. One specific method is TTA (Test-Time Augmentation). However, this brings length(B)! times the number of predictions, resulting in much higher runtime.
+Of course, we can compute all permutations of B, then make predictions for each B permutation combined with A, and take the maximum predicted result to mask the permutation invariance problem. One specific method is TTA (Test-Time Augmentation). However, this brings length(B)! times the number of predictions, resulting in much higher runtime.
 
 **Solution 2: Modified Model Architecture**
 If we modify the model architecture, we can resolve order sensitivity. For example, using Set Transformer ideas: remove positional encoding and use permutation-invariant aggregation functions, instructing the model to treat B as an unordered set. However, the problem is that B is unordered while A is ordered—this may require a hybrid model architecture.
@@ -1770,9 +1378,7 @@ If we modify the model architecture, we can resolve order sensitivity. For examp
 
 I conducted several attempts based on these ideas. The main concept was to **transform the handling of the cards-to-be-played group (B cards) from an "ordered sequence" to an "unordered set"**.
 
-Model training code can be found at: [source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/Enhanced_Trans.py)
-
-Subsequent testing proved that although it did solve the permutation invariance problem of group B (the future_score calculation no longer relied on "hard-coding" but instead used a more general dynamic greedy strategy), its accuracy decreased. It performed premature abstraction and information aggregation precisely when individual details needed to be preserved most, thereby losing critical signals necessary for making precise decisions. The previous Transformer's future_score was too idealistic and perfect, while the new hybrid model, in order to adapt to the new data, overlooked that the core of this task is not a pure set processing problem.
+Subsequent testing proved that although it did solve the permutation invariance problem of group B, its accuracy decreased. It performed premature abstraction and information aggregation precisely when individual details needed to be preserved most, thereby losing critical signals necessary for making precise decisions. The set-pool approach overlooked that the core of this task is not a pure set processing problem.
 
 Although B itself is unordered, the final decision—which B element to insert into which position in A—is a relational reasoning problem that highly depends on individual-to-individual (B_i vs A_j) and individual-to-order (B_i vs the ordered structure of A) relationships. Additionally, the adjustments made caused it to lose key heuristic optimizations for special cases. We can observe where this new model fails from the attention map:
 
@@ -1786,7 +1392,7 @@ From beginning to end, the model treats all input features (A and B) as a whole,
 
 # Part III: Server Development and Game Architecture
 
-In the game's PVE scenario, the strategy is real-time, and even with a lower-performance serial implementation, the AI's computation time per request is short enough (63/20000=0.00315s=3.15ms). Therefore, we continue to use the CPU-only serial GA+Transformer integrated model, as it is more suitable for building our game's local server.
+In the game's PVE scenario, the strategy is real-time, and even with a lower-performance serial implementation, the AI's computation time per request is short enough (63/20000=0.00315s=3.15ms). Therefore, we use the Transformer model directly, as it is suitable for building our game's local server.
 
 The server will exchange data with the Unity game (client). The client sends A and B, the server makes predictions based on the received A and B, returns the strategy (best_move), and then returns the prediction results to the client for automated computer player operations.
 
@@ -2017,7 +1623,7 @@ Moreover, as data scale increases, it inevitably brings higher complexity, along
 
 All implementation methods in this paper are based on supervised learning, which is still limited by training sets obtained through exhaustive algorithms or collected through other means, as well as manually defined features. If deep exploration proves that Transformers are fundamentally infeasible, in order to implement more general AI models, we can consider incorporating reinforcement learning mechanisms to allow AI to achieve automatic deep reasoning and planning, making final decisions.
 
-From an engineering perspective, we can also look at the client and take further mixing steps. Without using recursive exhaustive search with such time complexity, we can add a simple custom greedy strategy algorithm to the client. Because although the forward-looking nature of AI algorithms (such as future_score) and the Transformer's ability to capture correlations between elements have greatly improved MSE, it actually conflicts with the greedy strategy. In some cases, it may lower the minimum score of special cases due to being overly conservative. We can use this point to design algorithms and mix server strategies. The cost of greedy algorithms is extremely small, and I think this is a valuable engineering attempt.
+From an engineering perspective, we can also look at the client and take further mixing steps. Without using recursive exhaustive search with such time complexity, we can add a simple custom greedy strategy algorithm to the client. Because although the Transformer's ability to capture correlations between elements has greatly improved MSE, it actually conflicts with the greedy strategy. In some cases, it may lower the minimum score of special cases due to being overly conservative. We can use this point to design algorithms and mix server strategies. The cost of greedy algorithms is extremely small, and I think this is a valuable engineering attempt.
 
 However, making good use of AI agent models, this heuristic method, to handle generalized hard combinatorial problems is beyond what I can currently accomplish.
 

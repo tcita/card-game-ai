@@ -1,5 +1,4 @@
 import os
-import pickle
 import random
 import numpy as np
 import torch
@@ -144,28 +143,6 @@ def deal_cards_tool():
     B = [deck.pop() for _ in range(3)]
     return A, B
 
-import pickle
-
-def load_best_genome(filename):
-    try:
-        # 尝试打开并加载文件
-        with open(filename, 'rb') as file:
-            best_genome = pickle.load(file)
-        # print(f"genome loaded from {filename}")
-        return best_genome
-    except FileNotFoundError:
-        # 文件不存在时的处理
-        print(f"Error: The file '{filename}' was not found. Please check the file path.")
-    except PermissionError:
-        # 权限不足时的处理
-        print(f"Error: Permission denied when accessing the file '{filename}'.")
-    except EOFError:
-        # 文件为空或损坏时的处理
-        print(f"Error: The file '{filename}' is empty or corrupted.")
-    except Exception as e:
-        # 捕获其他未知异常
-        print(f"An unexpected error occurred while loading the file '{filename}': {e}")
-
 def complete_best_moves(best_moves):
 
     if len(best_moves) == 3:
@@ -184,178 +161,6 @@ def complete_best_moves(best_moves):
 
 
 # 像玩家一样做决策
-# 添加未来得分计算缓存
-_future_score_cache = {}
-
-
-def calculate_future_score_new(A_origin, B_origin):
-    """
-    通过一个更智能的动态贪心算法，来启发式地估算未来的潜在得分。
-
-    这个函数模拟了一个更优的贪心玩家的行为。在每一步，它会：
-    1. 扫描当前盘面（列表A）和剩余手牌（列表B），找出所有可能的匹配。
-    2. 对每一个可能的匹配，估算其能带来的“即时收益”。
-    3. 选择那个“即时收益”最高的匹配来“打出”。
-    4. 将这一步的得分累加到总分中，并更新盘面（从A中移除序列，从B中移除牌）。
-    5. 重复以上步骤，直到没有更多的匹配可以产生。
-
-    这个版本比旧版本更优，因为它不再依赖于匹配牌在A中的初始固定顺序，
-    而是动态地在每一步都做出当前最优的贪心选择。
-
-    :param A_origin: 初始的盘面列表A。
-    :param B_origin: 初始的手牌列表B。
-    :return: 计算出的累计未来得分 future_score。
-    """
-    # --- 1. 初始化和处理边界情况 ---
-    A = A_origin.copy()
-    B = B_origin.copy()
-    total_future_score = 0
-
-    # # 如果B中有重复的牌，
-    #
-    # if len(B) != len(set(B)) and set(A).isdisjoint(set(B)):
-    #     return  sum(A) + sum(B)
-
-    # 循环执行贪心策略，直到无法再进行任何匹配
-    while True:
-        # --- 2. 在当前状态下，寻找所有可能的下一步动作 ---
-        current_intersection = set(A).intersection(set(B))
-
-        # 如果当前没有牌可以匹配，则贪心过程结束
-        if not current_intersection:
-            break
-
-        potential_moves = []
-        for item in current_intersection:
-            try:
-                # 找到该牌在当前A中的位置
-                index = A.index(item)
-
-                # 估算打出这张牌的“即时收益”
-                # 注意：这里的得分计算方式与游戏规则中的单步得分计算一致
-                left_sum = sum(A[:index + 1]) + item
-                right_sum = sum(A[index:]) + item
-
-                # 将这个可能的“动作”及其预估收益记录下来
-                potential_moves.append({
-                    "item": item,
-                    "index": index,
-                    "score": max(left_sum, right_sum)  # 贪心策略：选择收益大的那一侧
-                })
-            except ValueError:
-                # 理论上不会发生，因为item来自交集，但作为健壮性保障
-                continue
-
-        # 如果没有有效的潜在动作，则结束
-        if not potential_moves:
-            break
-
-        # --- 3. 做出贪心选择：选择预估收益最高的动作 ---
-        potential_moves.sort(key=lambda x: x['score'], reverse=True)
-        best_next_move = potential_moves[0]
-
-        # --- 4. 执行选择的动作并更新状态 ---
-
-        # 累加这一步的得分
-        total_future_score += best_next_move['score']
-
-        # 从A中移除对应的序列
-        item_to_play = best_next_move['item']
-        index_in_A = best_next_move['index']
-
-        # 重新计算左右和以决定删除哪一侧（确保逻辑清晰）
-        left_sum_for_del = sum(A[:index_in_A + 1]) + item_to_play
-        right_sum_for_del = sum(A[index_in_A:]) + item_to_play
-
-        if left_sum_for_del >= right_sum_for_del:
-            del A[:index_in_A + 1]
-        else:
-            del A[index_in_A:]
-
-        # 从手牌B中移除已经打出的牌
-        B.remove(item_to_play)
-
-    # --- 5. 返回最终累计的启发式总分 ---
-    return total_future_score
-def calculate_future_score_default(A, remaining_B):
-    # 缓存键
-    cache_key = (tuple(A), tuple(remaining_B))
-
-    # 检查缓存
-    if cache_key in _future_score_cache:
-        return _future_score_cache[cache_key]
-
-    future_score = 0  # 初始化未来得分
-    if len(remaining_B) == 0:
-        return future_score  # 如果没有剩余的B玩家的牌，返回0
-    if not set(A) & set(remaining_B):  # 如果 A 和 B 没有任何重复元素
-        return future_score
-    # 复制A玩家的牌以便模拟
-    simulated_B = remaining_B.copy()
-
-    if len(simulated_B) == 1:
-        card_of_B = simulated_B[0]  # 获取最后一张B玩家的牌
-        matched = card_of_B  in A  # 判断是否能匹配
-        if not matched:
-            return future_score  # 如果不能匹配，返回0
-        else:
-            _, score = get_best_insertion_score(A, card_of_B)
-            return score
-
-
-
-    elif len(remaining_B) == 2:
-        card1, card2 = remaining_B  # 获取最后两张B玩家的牌
-
-        matched1 = card1  in A  # 判断第一张卡是否可以匹配
-        matched2 = card2  in A  # 判断第二张卡是否可以匹配
-
-        if card1==card2 and (not (card1 in A)):
-            return card1+card2+sum(A)  # 如果两张卡都一样， 一张插最前面一张插最后面
-
-        if not matched1 and (not matched2):
-            return future_score  # 如果两张卡都不能匹配，返回0
-
-        if matched1 and not matched2:  # 第一张可以匹配且第二张不能匹配
-
-            _, score1 = get_best_insertion_score(A, card1)
-            return score1 + card2  # 第二张可以插到第一张的匹配里
-
-        if matched2 and not matched1: # 第二张可以匹配且第一张不能匹配
-            _, score2 = get_best_insertion_score(A, card2)
-            return score2 + card1  # 第一张可以插到第二张的匹配里
-
-        # 如果两张卡都能匹配，分次插入，并返回较大得分
-
-        # 先插入card1计算得分
-        bestpos, score_card1 = get_best_insertion_score(A, card1)
-        # 插入card1后的A变成了什么
-
-        _, _, _, _, newA = simulate_insertion_tool(A, card1, bestpos)
-        # 把card2插入新的A
-        _, score_card2 = get_best_insertion_score(newA, card2)
-
-        # 计算它们的和
-
-        best_score1 = score_card1 + score_card2
-
-        # 先插入card2计算得分
-        bestpos, score_card2 = get_best_insertion_score(A, card2)
-        # 插入card2后的A变成了什么
-        _, _, _, _, newA = simulate_insertion_tool(A, card2, bestpos)
-        # 把card1插入新的A
-        _, score_card1 = get_best_insertion_score(newA, card1)
-
-        # 计算它们的和
-
-        best_score2 = score_card1 + score_card2
-
-        return max(best_score2, best_score1)
-
-        # 缓存结果
-    _future_score_cache[cache_key] = future_score
-    return future_score
-
 
 def get_best_insertion_score(A, card):
     max_score = -float('inf')
@@ -372,13 +177,6 @@ def get_best_insertion_score(A, card):
 
     return best_pos, max_score
 
-def calculate_score_by_strategy(A, B, strategy):
-
-
-    score1, _, _, _,A  = simulate_insertion_tool(A, B[strategy[0][0]],  max(1, min(len(A), strategy[0][1])))
-    score2, _, _, _,A  = simulate_insertion_tool(A, B[strategy[1][0]],  max(1, min(len(A), strategy[1][1])))
-    score3, _, _, _,_  = simulate_insertion_tool(A, B[strategy[2][0]],  max(1, min(len(A), strategy[2][1])))
-    return score1 + score2 + score3
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -431,20 +229,3 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 #             print(f"被移除的数组长度: {removed_len}")
 #             print(f"更新后的数组: {updated_A}")
 #             print("-" * 30)
-#
-# def Simulate_insertion_Last_Test():
-#     best_genome = load_best_genome()
-#     A = [2,8,1]
-#     B = [8,12]
-#     round_score = 0
-#     num_moves = 0
-#
-#     for i, x in enumerate(B):
-#         remaining_B = B[i+1:]
-#         pos, score, A = genome_choose_insertion(best_genome, A, B, x, remaining_B)
-#         print(f"Move {num_moves + 1}: Insert card {x} at position {pos}")
-#         print(f"Score: {score}, New A: {A}\n")
-#         round_score += score
-#         num_moves += 1
-#
-#     print(f"Final Score: {round_score}, Total Moves: {num_moves}")

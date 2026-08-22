@@ -7,33 +7,30 @@ terminology is only a convenient mental model; the real subject is
 **decision-sequence optimization** and building cheap surrogate models that
 mimic an expensive exhaustive search.
 
-Multiple approaches are implemented: Transformer (sequence model), genetic
-algorithm (GA), brute-force / tree search, and a score-only regression model.
+Multiple approaches are implemented: Transformer (sequence model, current focus)
+and brute-force / tree search as the exact baseline that generates training truth.
 
 **Full technical manual: [`docs/EN.md`](docs/EN.md)** — problem rules,
-complexity analysis (NP-completeness, search-space bounds), all model designs
-(GA / recursive / Transformer) and their experimental comparisons.
+complexity analysis (NP-completeness, search-space bounds), the Transformer
+model design and its experimental evaluation.
 
 ## Repo layout
 
 | Path | Role |
 |------|------|
-| `AI_algorithm/Trans.py` | Transformer move predictor (current focus; v2 training config: permutation augmentation, fixed LR schedule, fp32+TF32) |
-| `AI_algorithm/Enhanced_Trans.py` | Set-based (B as a set) Transformer variant |
-| `AI_algorithm/TAA_Trans.py` | Test-time-augmentation Transformer variant |
-| `AI_algorithm/AttentionMap_Trans.py` | Attention-map visualization |
-| `AI_algorithm/GA.py` | Genetic algorithm with island evolution → `trained/best_genome.pkl` |
-| `AI_algorithm/brute_force.py` / `tree.py` | Search baselines |
-| `AI_algorithm/transformer_score.py` | Score-only Transformer |
-| `AI_algorithm/tool/tool.py` | Shared core: insertion simulation, feature engineering, genome loading |
+| `AI_algorithm/Trans.py` | Transformer move predictor (current focus; canonicalize for permutation invariance, pos classification head, tie-aware training) |
+| `AI_algorithm/brute_force.py` / `tree.py` | Search baselines (exact truth via recursive enumeration) |
+| `AI_algorithm/tool/tool.py` | Shared core: insertion simulation, feature engineering, dealing |
 | `AI_algorithm/tool/two_model_comparing.py` | Fair evaluation harness (uniform fresh hands + brute-force truth, tie-aware accuracy) |
-| `AI_algorithm/Get_trainingset.py` / `Get_trainingset_huge.py` | Dataset generation |
+| `AI_algorithm/tool/compare_en_metrics.py` | EN.md §8 fair-protocol metrics + Table 4 permutation invariance |
+| `AI_algorithm/tool/small_exp.py` | Small-scale direction-validation experiments |
+| `AI_algorithm/Get_trainingset.py` | Dataset generation (uniform dealing + filter zero-score) |
 | `AI_algorithm/generalization_test.py` | Generalization testing |
 | `AI_algorithm/server.py` / `server_tester.py` | Flask serving layer |
 | `AI_algorithm/json/` | Datasets (untracked) + generation/convert scripts |
 | `AI_algorithm/unit_test/` | Unit tests |
-| `trained/` | Trained models & genomes (only the model files are tracked) |
-| `run_train_transformer.py` | Training entry point for the current v2 Transformer |
+| `trained/` | Trained models (only the model files are tracked) |
+| `run_train_transformer.py` | Training entry point for the Transformer |
 
 ## Training
 
@@ -51,7 +48,7 @@ are **not** committed (only generation code is uploaded).
 
 ## Serving
 
-`AI_algorithm/server.py` exposes the trained Transformer + GA genome over HTTP
+`AI_algorithm/server.py` exposes the trained Transformer over HTTP
 (built as a Docker image; see `Dockerfile` / `README.Docker.md`).
 
 ## Tests

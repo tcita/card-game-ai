@@ -38,7 +38,7 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset, input_dim=7):
+def load_model(path, preset, input_dim=6):
     cfg = ARCH_PRESETS[preset]
     model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1, **cfg)
     model.load_state_dict(torch.load(path, map_location=device))
@@ -46,7 +46,7 @@ def load_model(path, preset, input_dim=7):
     return model
 
 
-def predict_order_pos(model, A, B, num_a=6, num_b=3, input_dim=7):
+def predict_order_pos(model, A, B, num_a=6, num_b=3, input_dim=6):
     model.eval()
     feat = build_enhanced_features(A, B, num_a, num_b)
     if input_dim < feat.shape[1]:
@@ -71,7 +71,7 @@ def best_score_with_order(A, B, order):
     return best
 
 
-def analyze(model, n_hands, tag="", input_dim=7):
+def analyze(model, n_hands, tag="", input_dim=6):
     hits = order_errors = pos_errors = 0
     tied_size_list = []
     order_gap_list = []
@@ -123,12 +123,8 @@ def main():
     ap.add_argument("model", nargs="?", default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
     ap.add_argument("--preset", default="v2")
     ap.add_argument("--n", type=int, default=300)
-    ap.add_argument("--dim", type=int, default=7, help="输入特征维度（旧模型6，新特征7）")
-    ap.add_argument("--future-score", action="store_true",
-                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用）")
+    ap.add_argument("--dim", type=int, default=6, help="输入特征维度")
     args = ap.parse_args()
-
-    _T.use_future_score = args.future_score
 
     print("device:", device)
     print("model:", args.model, "preset=", args.preset, "dim=", args.dim)

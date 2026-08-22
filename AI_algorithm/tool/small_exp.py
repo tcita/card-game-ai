@@ -86,8 +86,8 @@ def main():
     ap.add_argument("--perm-n", type=int, default=200,
                     help="置换不变性/一致率测试手牌数")
     ap.add_argument("--baseline", default=os.path.join(PROJECT, "trained", "transformer_move_predictor_6x3_v2.pth"))
-    ap.add_argument("--baseline-dim", type=int, default=7,
-                    help="基线模型输入特征维度（旧 6 维模型如 tiepos/tie2m 传 6）")
+    ap.add_argument("--baseline-dim", type=int, default=6,
+                    help="基线模型输入特征维度")
     ap.add_argument("--rounds", type=int, default=800)
     ap.add_argument("--decomp", type=int, default=300)
     ap.add_argument("--min-gain", type=float, default=0.05,
@@ -145,7 +145,7 @@ def main():
 
     # 评估：候选模型 vs 基线（候选按 canonicalize，基线恒关、按其训练维度加载）
     print(f"[{tag}] 评测（rounds={args.rounds}, decomp={args.decomp}）...")
-    model_fns = [make_predictor(model_path, "v2", input_dim=7, canonicalize=args.canonicalize,
+    model_fns = [make_predictor(model_path, "v2", input_dim=6, canonicalize=args.canonicalize,
                                 pos_cls=args.pos_cls)]
     labels = [f"exp_{tag}"]
     if os.path.exists(args.baseline):
@@ -159,8 +159,8 @@ def main():
     # 置换不变性 + 输出一致率（候选模型；实验焦点）
     print(f"[{tag}] 置换不变性 + 输出一致率（perm_n={args.perm_n}）...")
     cand_model = load_eval_model(model_path, "v2", pos_cls=args.pos_cls)
-    inv = permutation_invariance(cand_model, args.perm_n, input_dim=7)
-    consist_full, consist_ratio = measure_consistency(cand_model, args.perm_n, input_dim=7)
+    inv = permutation_invariance(cand_model, args.perm_n, input_dim=6)
+    consist_full, consist_ratio = measure_consistency(cand_model, args.perm_n, input_dim=6)
     print(f"\n=== 置换指标（exp_{tag}）===")
     print(f"  置换不变性 (全排列达最优占比) : {inv['full_invariance']:.4f}")
     print(f"  置换命中率 (达最优的排列占比) : {inv['perm_hit_ratio']:.4f}")

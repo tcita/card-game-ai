@@ -26,13 +26,14 @@ AI_algorithm/json/normal_scores_uniq.jsonl
 AI_algorithm/json/data_uniq.jsonl
 AI_algorithm/json/data_raw2.json
 AI_algorithm/json/data2_uniq.json
-AI_algorithm/json/data_GA_skip.json
-AI_algorithm/json/data_GA_skip_uniq.json
 AI_algorithm/json/data_Trans_fill*.jsonl
-AI_algorithm/json/data_GA_fill.json
 AI_algorithm/json/data_raw.json
 AI_algorithm/json/data_Trans_fill.json
 AI_algorithm/json/data_Trans_skip.jsonl
+AI_algorithm/json/data_tie*.jsonl
+AI_algorithm/json/data_uniform*.jsonl
+AI_algorithm/json/data_Attention_Map.jsonl
+AI_algorithm/json/permutation_dataset.json
 
 # Generated analysis outputs (scripts live in tool/, results are not tracked)
 AI_algorithm/graph/

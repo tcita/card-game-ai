@@ -36,7 +36,7 @@ ARCH_PRESETS = {
 }
 
 
-def load_model(path, preset, input_dim=7, shared_pos=False, set_pool=False):
+def load_model(path, preset, input_dim=6, shared_pos=False, set_pool=False):
     cfg = ARCH_PRESETS[preset]
     model = TransformerMovePredictor(input_dim=input_dim, num_a=6, num_b=3, dropout=0.1,
                                      b_shared_pos=shared_pos, b_set_pool=set_pool, **cfg)
@@ -45,7 +45,7 @@ def load_model(path, preset, input_dim=7, shared_pos=False, set_pool=False):
     return model
 
 
-def predict_plain(model, A, B, input_dim=7):
+def predict_plain(model, A, B, input_dim=6):
     feat = build_enhanced_features(A, B, 6, 3)
     if input_dim < feat.shape[1]:
         feat = feat[:, :input_dim]
@@ -61,7 +61,7 @@ def predict_tta(model, A, B):
     return Transformer_predict_TTA(A, B, model, num_a=6, num_b=3)
 
 
-def predict_vote(model, A, B, num_a=6, num_b=3, input_dim=7):
+def predict_vote(model, A, B, num_a=6, num_b=3, input_dim=6):
     """测试时投票：6 种 B 排列各自出完整策略，逆映射回原始 B 索引空间，
     用 strategy_TrueScore（便宜模拟，非穷举）算真实得分，选得分最高的。"""
     best_moves = None
@@ -78,7 +78,7 @@ def predict_vote(model, A, B, num_a=6, num_b=3, input_dim=7):
     return best_moves
 
 
-def _predict(model, mode, A, B, input_dim=7):
+def _predict(model, mode, A, B, input_dim=6):
     if mode == "tta":
         return predict_tta(model, A, B)
     if mode == "vote":
@@ -86,7 +86,7 @@ def _predict(model, mode, A, B, input_dim=7):
     return predict_plain(model, A, B, input_dim)
 
 
-def run_eval(model, n_hands, mode, tag="", input_dim=7):
+def run_eval(model, n_hands, mode, tag="", input_dim=6):
     hits = 0
     achieved_list = []
     bias_list = []
@@ -108,7 +108,7 @@ def run_eval(model, n_hands, mode, tag="", input_dim=7):
     }
 
 
-def run_perm(model, n_hands, mode, tag="", input_dim=7):
+def run_perm(model, n_hands, mode, tag="", input_dim=6):
     full_hit = 0
     total_perms = 0
     hit_perms = 0
@@ -137,14 +137,10 @@ def main():
     ap.add_argument("--preset", default="v2")
     ap.add_argument("--n", type=int, default=2000)
     ap.add_argument("--perm_n", type=int, default=400)
-    ap.add_argument("--dim", type=int, default=7, help="输入特征维度（旧模型6维，新特征7维）")
-    ap.add_argument("--future-score", action="store_true",
-                    help="使用含 future_score 的特征（旧模型 v1/tie2m 训练时用；新实验 nofs/id7 不用）")
+    ap.add_argument("--dim", type=int, default=6, help="输入特征维度")
     ap.add_argument("--shared-pos", action="store_true", help="B 行共享位置编码的架构")
     ap.add_argument("--set-pool", action="store_true", help="方案B：B 行集合池化架构")
     args = ap.parse_args()
-
-    _T.use_future_score = args.future_score
 
     if not os.path.exists(args.model):
         print(f"[skip] 模型不存在: {args.model}")
