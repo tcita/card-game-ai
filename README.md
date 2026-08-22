@@ -48,8 +48,13 @@ are **not** committed (only generation code is uploaded).
 
 ## Serving
 
-`AI_algorithm/server.py` exposes the trained Transformer over HTTP
-(built as a Docker image; see `Dockerfile` / `README.Docker.md`).
+`AI_algorithm/server.py` exposes the trained Transformer over HTTP (Flask +
+Waitress, port 5000). Run it directly in a venv:
+
+```bash
+pip install -r requirements.txt
+python -m AI_algorithm.server
+```
 
 ## Tests
 

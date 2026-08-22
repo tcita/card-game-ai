@@ -84,7 +84,12 @@ def make_tr_predictor(model_path, preset, input_dim=6, canonicalize=False, pos_c
 
 
 def run(algos, n, seed):
-    random_np = np.random.RandomState(seed)
+    # deal_cards_tool 用 Python 的 random.shuffle，必须 seed random 模块，
+    # 否则每次发牌都不同（旧代码建了 np.random.RandomState 但从未接入 deal_cards_tool，无效）。
+    import random as _random
+    _random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
     scores = {name: [] for name in algos}
     times = {name: [] for name in algos}
     true_scores = []

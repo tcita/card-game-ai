@@ -43,6 +43,9 @@ AI_algorithm/tool/results_distribution.png
 # Compiled manual (render docs/EN.md to PDF locally, don't track the artifact)
 docs/main.pdf
 
+# Evaluation intermediate data (paired score arrays for the violin plot; regenerable via violin_plot.py)
+docs/score_violin_data.npz
+
 # Training logs & runtime artifacts
 training.log
 training_err.log

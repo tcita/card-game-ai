@@ -4,10 +4,18 @@
 > **均匀新手牌 + 递归现算真值 max_score + tie-aware 判定**（预测策略实际得分 == max_score 即算对）。
 > 置换不变性：同一手牌遍历 B 全部排列，统计仍能命中最优的比例。
 >
-> **当前最佳模型：poscls2m**（2M canonicalize + pos_cls，§6.15）——tie-aware 0.726、置换不变性 0.850、一致率 0.904、order 错误 0.0%。
-> Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13/§6.15）把 tie-aware 从 0.588 推到 0.726。
+> **当前最佳模型：poscls2m**（2M canonicalize + pos_cls，§6.15）。
+>
+> ⚠️ **勘误（2026-08-23）**：上方的 tie-aware 0.726 / 置换不变性 0.850 是训练期 small_exp.py（rounds=800）的旧测量，对不上 shipped checkpoint。用修好 seeding 的 compare_en_metrics.py / two_model_comparing.py 重测（n=2000, seed=42）：
+> - tie-aware **~0.845**（compare_en_metrics）/ **0.848**（two_model_comparing，修了分母 bug：原 hit/rounds 含被滤掉的 max_score==0 平凡手，低估 ~0.846×）
+> - 置换不变性（全排列达最优）**0.823**，达最优排列占比 **0.826**
+> - order 错误 **0.0%**，pos 错误 **~15.4%**（均差 20.1）——文档原 13% 同源 stale
+> - mean bias 2.91、MSE 72.59、Cohen's d 0.364
+> §6.15 的 0.726/0.850/13% 及"2M 红利≈0"叙事均基于旧测量，**不应再引用**；2M→30万 的 scaling 对比因 poscls01（7维+future_score）已无法重测，结论作废。EN.md 已改用验证后数字。
+>
+> Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13/§6.15）是提升 tie-aware 的有效杠杆。
 > **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，已被 poscls2m（6维）取代。
-> **已完成：** poscls2m 训练 + 评测（新最佳，2M 红利≈0）；EN.md 文档重构（§8.1）；mean-field Θ(n^{3/2}) 证伪 + 指数分析（§8.2）。
+> **已完成：** poscls2m 训练 + 评测；EN.md 文档重构；mean-field Θ(n^{3/2}) 证伪 + 指数分析（§8.2）；compare_en_metrics/two_model_comparing seeding 与分母 bug 修复。
 
 ---
 
@@ -318,6 +326,22 @@
 - **结论**：poscls2m 是当前主线最佳模型，替代 canon2m。下一步若要突破 0.73，需改 pos 头架构（如更大 pos_cls 容量、或 pos/order 联合解码），非堆数据。
 - **注**：评测末尾 small_exp.py 有 `IndexError: labels[1]`（baseline 标签缺失的小 bug，本次 `--baseline /nonexistent`），不影响评测——所有指标已打印完才报错，exit code 0。
 
+> ⚠️ **验证后勘误（2026-08-23，shipped checkpoint 重测）**：上表的 poscls2m 列是训练期 small_exp.py（rounds=800，全局未 seed 的 `random.shuffle`）测量，**对不上 shipped `exp_poscls2m.pth`**。两个评测脚本各有 bug，修后用同一 reproducible 协议（n=2000, seed=42）重测：
+>
+> | 指标 | 上表（stale） | 验证后（shipped） | 备注 |
+> |---|---|---|---|
+> | tie-aware | 0.726 | **~0.845** | compare_en_metrics |
+> | 置换不变性 | 0.850 | **0.823** | 全排列达最优；≈tie-aware（canonicalize 下二者同源） |
+> | pos 错误 | 13.0% | **~15.4%** | 均差 20.1 |
+> | 平均偏差 | 3.22 | 2.91 | |
+> | MSE | 82.13 | 72.59 | |
+>
+> **两个 bug**：
+> 1. `compare_en_metrics.run` 建了 `np.random.RandomState(seed)` 但从未接入 `deal_cards_tool`（后者用 Python `random.shuffle`），seeding 无效 → 每次跑数字飘。已补 `_random.seed(seed)`。
+> 2. `two_model_comparing.run_evaluation` 的 tie-aware 分母是 `rounds`（含被滤掉的 max_score==0 平凡手，~16%），被低估 ~0.846×（0.845→0.715）。pos_err 同源。已改用 `counted`（非平凡手数）。
+>
+> 两个 predictor 在相同 seed 发牌序列上预测 100% 一致（500/500），差异纯来自分母，非模型。poscls01（7维+future_score，§6.13）已无法重测，其 0.7275 保持原值但不可比。"2M 红利≈0"叙事依赖 stale 的 0.728→0.726 对比，**作废**（见 header 勘误）。order 0.0% 由 canonicalize 结构保证，不受影响。
+
 **决策：移除 GA + future_score + 依赖它们的死变体，仓库收敛为单 transformer 叙事。**
 
 **GA 移除理由：**
@@ -348,9 +372,9 @@
 ## 7. 结论与待办
 
 ### 已验证结论
-1. **canon2m（2M canonicalize）是当前已发布最佳真实模型**：tie-aware 0.588（超 tie2m 0.563）、置换不变性 0.543、输出一致率 0.880、order 错误 11.5%。详见 §6.9。**注：poscls01（30万）已以 0.728 超越之，待 2M 全量重训后成为新最佳。**
+1. **poscls2m（2M canonicalize + pos_cls）是当前已发布最佳真实模型**：shipped checkpoint 验证后 tie-aware ~0.845、置换不变性 0.823、输出一致率 0.904、order 错误 0.0%、pos 错误 ~15.4%。详见 §6.15（含勘误）。前身 canon2m（tie-aware 0.588、置换不变性 0.543）已被超越，详见 §6.9。
 2. pos 标签歧义已解决（tie-aware 集合目标）；order tie-aware 方向已证伪。
-3. 数据规模收益衰减快，5M 不值得跑。
+3. 数据规模收益：**未做 controlled scaling sweep，不声称结论**。"2M 红利≈0"旧叙事依赖 stale 测量 + poscls01（7维，无法重测），已作废（见 header / §6.15 勘误）。
 4. **置换不变性是真难题**：v1（0.228）> tie2m（0.143~0.170）> shpos（0.210），全部不达标——**直到 canonicalize 才达标**。
 5. **特征层三次修复无效**（nofs/id7）；**TTA 平均 logits 崩盘**（0.007）；**投票可到 0.77~0.81 但只是工程兜底**；**共享位置编码仅微弱改善（0.21）**。
 6. **方案 B（set-pool）结构性排列不变（一致率 0.78~0.82）但质量 0.28**；位置独立↔质量、共享↔排列不变是强 trade-off。
@@ -374,9 +398,10 @@
 - [x] **pos 头优化**：pos 分类头（exp_poscls01，30万）大成功——pos 错误 40.3%→20.0%、tie-aware 0.54→0.73，诊断（取整落空是解码缺陷）成立。详见 §6.13。待上 2M 全量。
 - [x] **发牌协议改全随机+滤0分**（§6.12）：代码已改完，待跑 2M 新数据 + 重训。
 - [x] **GA 与 future_score 全仓库移除**（§6.14）：代码 + 文档清理完成，特征 7→6 维。
-- [x] **文档结构重构 EN.md**（§8.1）：padding ablation 删、§12 搬到§2、可视化删、特征列6维、C4 SVG、章节合并重编号。**数字待填**（Table1-5 + §6/§7 旧 v1 数字段）。
-- [ ] 评测脚本 --dim 默认已改 6；旧模型（v1/canon2m）评测失效，待 poscls2m 重训后恢复。
-- [ ] **poscls2m 训练中**（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 向量化 9.5×，~7min/epoch）：完成后填 Table1-5 数字，与 poscls01(30万 0.728) 对比验证 2M 数据红利，更新 server.py MODEL_PATH。
+- [x] **文档结构重构 EN.md**（§8.1）：padding ablation 删、§12 搬到§2、可视化删、特征列6维、C4 SVG、章节合并重编号。Table 1-5 + §6/§7 数字已填并经 shipped checkpoint 验证（见 §6.15 勘误）。
+- [x] 评测脚本 --dim 默认已改 6；旧模型（v1/canon2m）评测失效（future_score/7维），poscls2m 已重训替代。
+- [x] **poscls2m 训练完成**（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 向量化 9.5×）：shipped checkpoint 验证后 tie-aware ~0.845、置换不变性 0.823、order 0.0%、pos ~15.4%。server.py MODEL_PATH 已指向 exp_poscls2m.pth。
+- [x] **harness bug 修复**（§6.15 勘误）：compare_en_metrics seeding 无效（未 seed random）、two_model_comparing tie-aware 分母含被滤平凡手。修后 reproducible（seed=42, n=2000）。
 
 ### 脚本清单
 - `AI_algorithm/tool/small_exp.py`：小样本方向验证（--tie-pos / --tie-order / --shared-pos / --set-pool / --consist / --canonicalize / --tag；训完自动出 tie-aware+失败分解+置换不变性+一致率+达标判定）

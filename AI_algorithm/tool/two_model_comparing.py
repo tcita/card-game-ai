@@ -110,6 +110,8 @@ def run_evaluation(model_fns, labels, rounds=2000, decomp_n=400):
     pos_gap = [[] for _ in range(n_models)]
     tied_sizes = []
     times = [[] for _ in range(n_models)]
+    counted = 0          # 非平凡（max_score>0）手数 —— tie-aware 的正确分母
+    decomp_counted = 0   # 进入失败分解的非平凡手数 —— order/pos 错误率的正确分母
 
     t0 = time.time()
     for i in range(rounds):
@@ -118,6 +120,7 @@ def run_evaluation(model_fns, labels, rounds=2000, decomp_n=400):
         # 滤平凡 0 分样本（任意策略都得 0 分，无最优解；与训练数据生成协议一致）
         if max_score == 0:
             continue
+        counted += 1
         true_list.append(max_score)
 
         moves_list = []
@@ -133,6 +136,7 @@ def run_evaluation(model_fns, labels, rounds=2000, decomp_n=400):
 
         # 失败分解（最优集合每手只算一次，与模型数量无关）
         if i < decomp_n:
+            decomp_counted += 1
             opt_orders = {}
             for order in itertools.permutations(range(len(B))):
                 opt_orders[order] = (best_score_with_order(A, B, order) == max_score)
@@ -153,15 +157,15 @@ def run_evaluation(model_fns, labels, rounds=2000, decomp_n=400):
         ach = np.array(achieved_list[j])
         true = np.array(true_list)
         results[labels[j]] = {
-            "tie_aware_acc": hit[j] / rounds,
+            "tie_aware_acc": hit[j] / counted if counted else 0.0,
             "mean_achieved": float(ach.mean()),
             "mean_true": float(true.mean()),
             "normalized": float(ach.mean() / true.mean()),
             "mean_bias": float(np.mean(true - ach)),
             "mse": float(np.mean((true - ach) ** 2)),
             "max_bias": float(np.max(true - ach)),
-            "order_err": order_err[j] / decomp_n if decomp_n else 0.0,
-            "pos_err": pos_err[j] / decomp_n if decomp_n else 0.0,
+            "order_err": order_err[j] / decomp_counted if decomp_counted else 0.0,
+            "pos_err": pos_err[j] / decomp_counted if decomp_counted else 0.0,
             "order_gap_mean": float(np.mean(order_gap[j])) if order_gap[j] else 0.0,
             "pos_gap_mean": float(np.mean(pos_gap[j])) if pos_gap[j] else 0.0,
             "time_per_hand": float(np.mean(times[j])),
@@ -269,6 +273,10 @@ def main():
                     help="模型1推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
     ap.add_argument("--canonicalize2", action="store_true",
                     help="模型2推理时把 B 规范化为升序（训练 canonicalize_b 的模型配套）")
+    ap.add_argument("--pos-cls1", action="store_true",
+                    help="模型1使用 pos 分类头解码（poscls 系列模型配套）")
+    ap.add_argument("--pos-cls2", action="store_true",
+                    help="模型2使用 pos 分类头解码（poscls 系列模型配套）")
     ap.add_argument("--rounds", type=int, default=2000)
     ap.add_argument("--decomp", type=int, default=400)
     ap.add_argument("--plot", nargs="?", const="compare.png", default=None, help="保存对比图")
@@ -285,7 +293,7 @@ def main():
 
     if os.path.exists(args.model1):
         model_fns.append(make_predictor(args.model1, args.preset1, input_dim=args.dim1,
-                                        canonicalize=args.canonicalize1))
+                                        canonicalize=args.canonicalize1, pos_cls=args.pos_cls1))
         labels.append(f"{os.path.basename(args.model1)} ({args.preset1}, dim={args.dim1}"
                       f"{', canon' if args.canonicalize1 else ''})")
     else:
@@ -293,7 +301,7 @@ def main():
 
     if os.path.exists(args.model2) and args.model2 != args.model1:
         model_fns.append(make_predictor(args.model2, args.preset2, input_dim=args.dim2,
-                                        canonicalize=args.canonicalize2))
+                                        canonicalize=args.canonicalize2, pos_cls=args.pos_cls2))
         labels.append(f"{os.path.basename(args.model2)} ({args.preset2}, dim={args.dim2}"
                       f"{', canon' if args.canonicalize2 else ''})")
     else:
