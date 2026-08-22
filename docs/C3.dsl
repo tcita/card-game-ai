@@ -55,7 +55,7 @@ workspace "Card Game System" {
                     tags "Component"
                 }
 
-                predictor = component "Predictor" "Integrates the prediction strategy API with Transformer and Genetic Algorithm (GA), using pre-trained models for strategy predictions." "AI/Python" {
+                predictor = component "Predictor" "Integrates the prediction strategy API with the Transformer model, using a pre-trained model for strategy predictions." "AI/Python" {
                     tags "Component"
                 }
             }

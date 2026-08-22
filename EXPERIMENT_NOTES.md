@@ -7,6 +7,7 @@
 > **当前最佳模型：canon2m**（2M canonicalize，§6.9）——tie-aware 0.588、置换不变性 0.543、一致率 0.880。
 > Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13）进一步把 tie-aware 推到 0.728（30万）。
 > **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，待 poscls2m（6维）重训后恢复。
+> **进行中：** poscls2m 训练（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 已向量化 9.5×，~7min/epoch）；EN.md 文档重构已完成（§8.1）。
 
 ---
 
@@ -348,8 +349,9 @@
 - [x] **pos 头优化**：pos 分类头（exp_poscls01，30万）大成功——pos 错误 40.3%→20.0%、tie-aware 0.54→0.73，诊断（取整落空是解码缺陷）成立。详见 §6.13。待上 2M 全量。
 - [x] **发牌协议改全随机+滤0分**（§6.12）：代码已改完，待跑 2M 新数据 + 重训。
 - [x] **GA 与 future_score 全仓库移除**（§6.14）：代码 + 文档清理完成，特征 7→6 维。
-- [ ] **文档重构 EN.md**：§8 旧三表换 compare_en_metrics 公平协议四表；置换/泛化旧补丁讨论换 canonicalize 结果（GA 段落已删）。详见 §8 文档决策。
+- [x] **文档结构重构 EN.md**（§8.1）：padding ablation 删、§12 搬到§2、可视化删、特征列6维、C4 SVG、章节合并重编号。**数字待填**（Table1-5 + §6/§7 旧 v1 数字段）。
 - [ ] 评测脚本 --dim 默认已改 6；旧模型（v1/canon2m）评测失效，待 poscls2m 重训后恢复。
+- [ ] **poscls2m 训练中**（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 向量化 9.5×，~7min/epoch）：完成后填 Table1-5 数字，与 poscls01(30万 0.728) 对比验证 2M 数据红利，更新 server.py MODEL_PATH。
 
 ### 脚本清单
 - `AI_algorithm/tool/small_exp.py`：小样本方向验证（--tie-pos / --tie-order / --shared-pos / --set-pool / --consist / --canonicalize / --tag；训完自动出 tie-aware+失败分解+置换不变性+一致率+达标判定）
@@ -383,6 +385,19 @@
 - **§8 旧三表**（3050+有偏生成器）→ 换 compare_en_metrics 公平协议四表（含 Table4 置换不变性）。
 - **置换/泛化旧补丁讨论** → 换 canonicalize 结果（§6.7-6.10）。
 - **GA 段落**（§2 实现、§3 future_score、§7-14 对比/集成、§15、PartIII）→ 全删，文档收敛为单 transformer 叙事。
+
+### §8.1 EN.md 结构重构（2026-08-22，已完成）
+GA 段落删除之外，本轮进一步把 Part II 收敛为"单 transformer 叙事 + 公平协议待填表"，删除所有过时调查叙事与孤儿图：
+
+- **padding/skipping ablation 删除**：§5 标题改"Dataset Preprocessing"，删 train/compare 过渡 + GA 残留（"generate training sets for both Genetic Algorithm and Transformer"）+ §11 整节（Skip vs Pad 三表 + Figure 3）。前半（L709）6 行 trade-off 指针换成一句"选 padding 的理由"——保留那 10% 部分得分样本的前两步信号（旧"padding 引入0分识别"在 §6.12 filter max_score==0 流水线下已不成立）。
+- **§12 Order Sensitivity 整章删除**：v1 的 66vs45 置换测试、"开放问题"框架、future_score 泛化担忧、set-pool 失败叙事、AttentionMap.png 全删。**canonicalize + set-pool 的设计辩护搬到 §2 Feature Engineering** 后新增 `### Canonicalization` 段（机制：argsort 升序规范化 + unsort 回原索引；为何不用 set-transformer：set-pool 失败丢关系推理精度）——文档从"调查开放问题"改为"陈述当前架构决策来由"。
+- **可视化章节删除**：原 §4（violin/bias bar 设计介绍 stub）+ §8（实际图+解读，含过时 v1 数字）整删；删 `Figure_1.png`/`Figure_3.png`/`AttentionMap.png` 三个孤儿图。Violin 与 Table 1 冗余，bias 分段信息 §7 文字已覆盖。
+- **特征列表更新为当前 6 维**：§2 Feature Engineering 列表去掉 future_score_ratio、dead intersection_size/num_a，补 val/13（值身份列，支撑 B 行共享位置编码）。A/B 均为 6 维。
+- **章节合并重编号**：§6+§7 合并为 `## 5. Algorithm Performance Comparison`（空 stub 并入，加公平协议配置行）；新增 Table 4（置换不变性，占位）+ Table 5（泛化 |A|=9，占位）。Part II 现 §1–§7 连续。
+- **C4 图 PNG → SVG + DSL 去 GA**：`C2.dsl`/`C3.dsl` 去掉 GA/双模型措辞；`c1/c2/c3.png` 三个位图换为 `SystemContext/Containers/ComponentDiagram.svg`（矢量、可 diff、去 structurizr 时间戳水印）。Part III 内容本身不过时（架构/Docker/设计模式/Demo 截图），保留不动。
+- **Duplicate-count asymmetry 注记**：§2 Transformer_predict fast-path 后补一条——B 有 2 张同值（+第3张 y）可夹住 A 得满分 sum(A)+sum(B)；3 张同值因匹配两端同消只能配 1 对，封顶 sum(A)+sum(B)−x。匹配规则结构性性质，解释 fast-path 用"零重复"精确守卫。
+
+**剩余待 poscls2m 完成后填**：Table 1–5 数字（_pending_）；§6 综合分析 + §7 结论里引用旧 v1 数字的段落（58.71/MSE 14.24/Cohen's d -0.189 等）待公平协议新表替换。
 
 ### 指标体系教训（§6.10 延伸，保留）
 EN.md §8 三表（性能/偏差/t检验）只测单次得分质量，看不到排列敏感性。v1 在这套指标下最优（MSE 9.3）但那是 §4 假泛化；canon2m 的价值在 Table4 置换不变性。**任何模型对比必须补 Table4，否则结论会错。**

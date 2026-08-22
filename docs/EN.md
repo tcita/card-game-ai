@@ -50,10 +50,8 @@ This section provides a detailed description of the game rules and their program
 This section delves into the inner workings of the AI system used in the game and its core implementation, covering:  
 - **AI Model Implementation**  
 - **Model Training**  
-- **Ablation Studies on Data Preprocessing**  
-- **Model Evaluation**  
-- **Ensemble Model Evaluation and Optimization**  
-- **Discussion on the Transformer's Order Sensitivity: Observations, Possible Causes, and Open Questions**
+- **Dataset Preprocessing**  
+- **Model Evaluation**
 
 ### 3. Server Deployment and Game Architecture  
 This section presents the Unity client architecture and live gameplay demonstration, including:  
@@ -693,7 +691,8 @@ generate_training_data(num_samples=10000)
 >   by *score equality* (tie-aware accuracy), not by label matching.
 > - **It biases what the model learns**: a model trained on this data picks up the
 >   tie-break pattern instead of the true set of optimal strategies, which surfaces as
->   the order sensitivity analyzed later (see the "Order Sensitivity" section).
+>   the order sensitivity that canonicalization was designed to eliminate (see
+>   **Canonicalization** under Feature Engineering).
 > - **Training must be made permutation-aware**: applying a random permutation to `B`
 >   and remapping the labels accordingly (`permute_b=True`, see
 >   `prepare_data_transformer`) exposes all tied-optimal orders to the model and
@@ -706,12 +705,7 @@ Here is a key point:
 
 The length of `best_moves` is not always 3. This occurs when, after playing two cards from hand B, the remaining card cannot form any scoring combination with hand A—i.e., no further points can be earned regardless of how the remaining card is played. In such cases, `recursive_StrategyAndScore` does not include that move in the strategy. Upon inspecting the generated `best_moves`, we found that approximately 10% of the samples exhibit this behavior (i.e., have fewer than 3 moves).
 
-***Thus, we face a critical design decision: for these `best_moves` sequences whose length is not strictly 3, should we skip them entirely or pad them to length 3?***  
-Skipping them might discard valuable underlying relationships in the data, while padding could potentially introduce noise.
-
-This trade-off must be evaluated based on the performance of models trained under each approach. Subsequent experimental validation shows that models trained on padded data consistently outperform those trained on skipped data. A detailed comparative analysis is provided in Section 2 under the subsection titled ***"Dataset Preprocessing: Padding vs. Skipping."***
-
-Therefore, we now assume by default that the dataset has undergone padding processing; specific analytical details will be discussed thoroughly in the AI model evaluation.
+***We choose padding.*** These samples still carry genuine scoring signal in their first two moves — they have `max_score > 0`; only the final card is unmatchable. Skipping them would discard that signal wholesale; padding appends a placeholder third move whose real semantics is "no valid placement," preserving the sample while marking the inert step.
 
 Since A and B are randomly generated using the `deal_cards_tool`, the dataset needs to be deduplicated via Python's `set`, followed by format inspection and exception handling ([source code](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/json/dedpu.py#L4)).
 
@@ -781,6 +775,7 @@ Transformer_predict(A, B, model, num_a=6, num_b=3)
 - Performs prediction using a trained Transformer model (specifically for $|A|=6$, $|B|=3$).
 - Employs a heuristic check: if **A** and **B** are disjoint and **B** contains no duplicate elements, scoring is impossible. In such cases, prediction is skipped and a default move strategy is returned directly. (Note: such samples are already excluded during dataset generation, because their optimal strategies are shorter than 3 moves.)
 - Intuition: If $A \cap B = \emptyset$ and **B** has no duplicates, no matches can be formed. However, if **B** contains duplicates (e.g., $b_1 = b_2$), inserting the two copies at opposite ends of **A** can enclose the whole sequence in a single match, potentially achieving a maximum score of $\text{sum}(A) + \text{sum}(B)$.
+- **Duplicate-count asymmetry:** because a match removes *both* endpoints of the matched interval, an odd number of copies in **B** necessarily leaves one unmatchable. Concretely, when $A \cap B = \emptyset$: two copies of value $x$ (plus a third card $y$) can still reach the full $\text{sum}(A)+\text{sum}(B)$ by sandwiching $y$ between the two $x$'s so the bracket removes $[x, A, y, x]$; but three copies of $x$ can form only one pair, wasting the third, capping the score at $\text{sum}(A)+\text{sum}(B)-x$. This is a property of the matching rule itself (no special handling is applied); it only motivates the fast-path's exact "no duplicates" guard rather than a weaker check.
 
 - **Parameters**:
   - `A` (numpy.ndarray): Array representing sequence **A**.
@@ -850,10 +845,10 @@ For each element a (number) in A:
 [
   Ratio of a to the sum of all elements in A,
   Whether it is an extreme value (min/max),
-  Standardized value of a,
+  Standardized value of a (z-score),
   Relative position of a in A,
-  Normalized value of a,
-  Ratio of intersection size between A and B to the number of elements in A
+  Min-max scaled value of a,
+  Ratio of a to 13 (deck maximum)
 ]
 ```
 
@@ -861,7 +856,9 @@ For each element a (number) in A:
 
 **Relative Position**: The index of **a** in **A** divided by the length of **A**, i.e., $i / |A|$, reflecting where in **A** the element sits
 
-**Normalized Value**: Between 0-1, directly reflects the numerical value of **a**
+**Min-max Scaled Value**: $(a - \min A)/(\max A - \min A) \in [0,1]$, the position of **a** within **A**'s value range
+
+**Ratio to 13**: $a/13$, the card value normalized by the deck maximum (K=13); this value-identity column is what lets the model share one positional encoding across all B elements (see Canonicalization below)
 
 Features for Sequence B (Insertion Sequence)
 
@@ -869,11 +866,11 @@ For each element **b** in B:
 ```
 [
   Ratio of b to the sum of all elements in B,
-  Ratio of future score to (sum of A + sum of B),
   Whether b exists in A (intersection),
   Relative position of b in A (if no intersection, -0.1),
   Ratio of duplicate elements in B to all B elements,
-  Whether it is an extreme value (min/max)
+  Whether it is an extreme value (min/max),
+  Ratio of b to 13 (deck maximum)
 ]
 ```
 
@@ -882,6 +879,18 @@ Output Results
 After training, a `.pth` file is generated containing the trained weights of the `TransformerMovePredictor` model, which can be used for subsequent strategy prediction.
 
 Here, features are computed only once for the initial A and B. This is a **one-shot prediction**.
+
+---
+
+### Canonicalization: Making the Model Permutation-Invariant
+
+The optimal score for a hand is independent of the order of **B** — any permutation of **B** admits the same maximum. A naive Transformer violates this: positional encoding and self-attention both make the output depend on input order, so the same hand presented under different **B** permutations yields different predictions. Two design choices resolve this.
+
+**Why not modify the architecture (set-based pooling).** The first idea was to treat **B** as an unordered set — strip **B**'s positional encoding and aggregate with a permutation-invariant pooling function, à la Set Transformer. This *did* achieve permutation invariance, but at a clear cost in accuracy. The task is not pure set processing: the final decision — which **B** element to insert at which position in **A** — is a relational reasoning problem that depends on $B_i$ vs $A_j$ and $B_i$ vs the *ordered* structure of **A**. Premature set-level abstraction collapses the per-element detail that precise placement needs. Both extremes — fully ordered and fully set-based — are wrong here.
+
+**Canonicalize the input instead.** Rather than fight the architecture, the model keeps its standard ordered Transformer (positional encoding intact, **A** processed in order) but is forced to see **B** in a single canonical order regardless of how it was dealt. At inference, $\sigma = \mathrm{argsort}(B)$ (stable ascending sort) is applied: **B** is reordered to $B_\text{in} = [B[\sigma_k]]$, the model predicts an order relative to $B_\text{in}$, and the output indices are mapped back via $\sigma$ to the caller's original **B** indexing. The same canonicalization is applied as a training augmentation (`permute_b` / `canonicalize_b`), so every **B** permutation reduces to the same canonical input. The model is permutation-invariant *by construction* — not because it learned to ignore order, but because it never sees a non-canonical order.
+
+The value-identity column ($b/13$) above is what makes this work with a *shared* positional encoding for **B**: since every **B** row carries its raw value, the model can distinguish elements even when they share one position. This is the "middle ground" the set-pool failure pointed to — keep the ordered machinery, but collapse **B**'s order freedom at the input boundary.
 
 ---
 
@@ -1027,19 +1036,9 @@ Analyzes the **bias** between model scores and ground truth.
 - The t-test only tells us whether the difference is "significant," but doesn't indicate how "large" this difference is
 - Cohen's d measures the **actual size or impact degree** of the difference (very small, small, medium, large)
 
-## 4. Visualization Analysis
+## 4. Dataset Preprocessing
 
-### Violin Plot
-- **Purpose**: Display the **complete distribution** of two datasets (ground truth, Transformer scores)
-
-### Bias Bar Chart
-- **Purpose**: Observe the bias patterns of models across different score ranges and the number of samples in each score range
-
-The bias bar chart is designed with the y-axis scale aligned with the violin plot. Leveraging the violin plot's characteristic of intuitively displaying the distribution of predicted scores, it becomes easy to visually see the distribution of prediction data falling within a certain score range relative to all prediction data, and to understand the average bias of that score range.
-
-## 5. Dataset Preprocessing: "Padding" and "Skipping" (Ablation Study)
-
-Now we can return to the issue of handling `best_move` entries in the training set that are not strictly length 3. (This arises from exhaustive recursion - for example, after the second operation, no matter how the third card is played, no points can be scored. In this case, the returned `best_move` has length 2 instead of 3. Testing shows that cases where `best_move` length is not strictly 3 account for approximately **10%** of the training set.)
+We pad `best_moves` shorter than 3 to length 3 (see the decision above): the missing move indices are filled with placeholder `[i, 0]` entries. The deduplication and format handling below apply to the padded dataset.
 
 
 Training Set Generation Code"
@@ -1074,17 +1073,6 @@ def generate_training_data(num_samples=10000):
 generate_training_data(num_samples=10000)
 ```
 
-Next, we train models separately using the padding/skipping methods and compare them.
-
-**The following data is based on my experimental results.**
-
----
-
-### Discussion Based on Dataset Preprocessing Using "Padding"
-
-We use this function to generate training sets for both the Genetic Algorithm and Transformer:
-- `data_transformer_fill.json`
-
 ### Deduplication Processing
 
 
@@ -1101,18 +1089,10 @@ This is extremely small and validates the previously discussed "massive decision
 
 Since 5M data is quite large, I converted it to **JSONL format** here, which helps improve efficiency.
 
-Here, **the Transformer** is compared against the ground-truth maximum score.
+## 5. Algorithm Performance Comparison
 
-Running the comparison function with **5,000 test rounds**, the following statistical data was obtained:
-
-## 6. Statistical Data Comparison Analysis Table
-
-**Test Configuration:** 20,000 test rounds  
+**Test Configuration:** 20,000 test rounds under the fair protocol (uniform dealing via `deal_cards_tool` + recursive ground-truth `max_score`), tie-aware score equality.
 **Comparison Objects:** Transformer vs Ground Truth
-
----
-
-## 7. Algorithm Performance Comparison
 
 ### Table 1: Performance Metrics
 
@@ -1148,9 +1128,31 @@ Running the comparison function with **5,000 test rounds**, the following statis
 
 *All biases are calculated as corresponding ground truth data minus corresponding predicted value data.
 
+### Table 4: Permutation Invariance
+
+A single-shot score (Tables 1–3) cannot detect order sensitivity — a model can score well on average yet still give different predictions for permutations of the same hand. This table exhausts all value-distinct permutations of **B** per hand and measures whether each reaches the optimal `max_score` (generated by `compare_en_metrics.py`, Table 4).
+
+| Metric | Transformer | Ground Truth |
+|------------------------|-------------|--------------|
+| **All-permutations optimal (ratio)** | _pending_ | 1.000 |
+| **Optimal permutations (ratio)** | _pending_ | 1.000 |
+
+The Transformer column is expected to reach ~1.000 by construction under canonicalization (see **Canonicalization** under Feature Engineering); deviations would indicate a canonicalization bug rather than a learned limitation.
+
+### Table 5: Generalization (out-of-distribution length)
+
+Trained at $|A|=6, |B|=3$. This table evaluates on larger hands ($|A|=9$) to test whether the model learned a transferable strategy or memorized the training scale (generated by `generalization_test.py`).
+
+| Metric | Transformer | Ground Truth |
+|------------------------|-------------|--------------|
+| **Average Score** | _pending_ | _pending_ |
+| **MSE vs max_score** | _pending_ | - |
+
+_Numeric values are filled from the fair-protocol run after the canonicalize + pos_cls retrain._
+
 ---
 
-## 8. Comprehensive Performance Analysis
+## 6. Comprehensive Performance Analysis
 
 From the experimental data, the **Transformer** aligns well with the ground-truth maximum score across the key metrics, particularly in prediction accuracy and bias control.
 
@@ -1171,224 +1173,13 @@ From the experimental data, the **Transformer** aligns well with the ground-trut
 
 - In predicting **minimum scores**, the Transformer shows some deviation, with a minimum-score bias reaching **-53**. This may indicate that the Transformer still needs improvement in extreme value prediction. However, it has **0 bias** for maximum score predictions, suggesting strong performance in the high-score range.
 
-## 9. Visualization Analysis and Ablation Study Results
-
-### Figure 1 Analysis: Padding Strategy 
-
-![](Figure_1.png)
-#### Left Plot: Score Distribution 
-
-This plot displays the overall distribution of ground truth scores and predicted scores from both algorithms.
-
-- **Shape width**: Represents data density at each score level. Wider sections indicate more data points.
-- **Internal box**: The middle horizontal line represents the median, and the box represents the data range from 25% to 75% (interquartile range).
-
-#### Analysis Points:
-
-**Ground Truth:**
-- Score distribution is relatively concentrated between 40-80 points, with a median around 59.
-- This serves as the benchmark; an ideal algorithm should generate a similar distribution.
-
-- Its distribution shape is similar to ground truth but shifted toward lower scores.
-- Its median is significantly lower than ground truth, around 53 points.
-
-**Transformer:**
-- Its distribution shape and position highly align with ground truth.
-- Its median almost coincides with ground truth's median, both around 59 points.
-- The Transformer's predicted scores closely match the actual distribution with no obvious systematic bias.
-
-**Summary:** From the score distribution perspective, the Transformer successfully replicates the distribution characteristics of ground truth. The predictions contain very few extreme minimum value outliers.
-
----
-
-#### Right Plot: Mean Prediction Bias by True Score Interval
-
-This plot provides deeper bias analysis by dividing data into 5-point intervals based on true scores (Y-axis), then calculating the average difference between algorithm predictions and ground truth within each interval (i.e., mean bias = predicted value - true value).
-
-- **X-axis**: Represents mean bias
-  - Negative values: Underestimation (predicted value < true value)
-  - 0 value (red dashed line on right): No bias, the ideal state
-  - *Note: All biases with ground truth are negative because these are scores obtained using the insertion simulation function `simulate_insertion_tool` (code in [code_path](https://github.com/tcita/card-game-ai/blob/master/AI_algorithm/tool/tool.py#L41)) based on model-predicted operations. This value must be ≤ theoretical optimal score, so algorithms can only underestimate scores, and x-axis values can only be non-positive.*
-
-- **Y-axis**: True score intervals
-- **Bars**: Green represents the Transformer bias
-- **n**: Indicates sample count within each score interval; larger sample sizes yield more reliable bias results for that interval
-
-#### Analysis Points:
-
-
-**Transformer (Green bars):**
-- Green bars are close to the 0-value line, indicating very small bias
-- In most score intervals, the Transformer only slightly underestimates, but in low-score ranges (e.g., 25-30 points) and extremely high-score ranges (e.g., 95-100 points), its bias is relatively severe
-
-**Summary:** The bias analysis chart confirms the violin plot conclusions. The Transformer's prediction bias is very small.
-
----
-
-## 10. Overall Conclusion
+## 7. Overall Conclusion
 
 The Transformer's prediction results align well with ground truth across all core metrics with small errors, making it a sound surrogate for the exhaustive search.
 
 **Common weakness:** Both have suboptimal extreme value predictions. I believe this is due to the proportion of extreme value points at the distribution edges in the training set, and it's possible that certain score ranges with high bias encountered out-of-distribution samples.
 
 ---
-
-## 11. Comparison of "Padding" vs "Skipping" (Ablation Study)
-
-Now we return to using the "skipping" method to process the dataset and perform the same statistical analysis.
-
-Since the process is almost identical to "padding," only an overview is provided here.
-
-### Obtaining and Preprocessing Datasets
-
-Obtained `data_transformer_skip.jsonl` dataset and preprocessed it (after skipping samples where move length ≠ 3, approximately 90% of data remains; 5M dataset × 90% is large enough for sufficient training).
-
-Trained the Transformer and saved it, using the same evaluation method as the "padding" approach.
-
-### Table 2: Skip Strategy Results
-
-| Metric                  | Transformer | Ground Truth |
-|------------------------|------------------|---------------------------|--------------|
-| **Average Score**       | 52.51           | 56.24                     | 59.43        |
-| **Median Score**        | 53.00           | 58.00                     | 59.00        |
-| **Score Std Dev**       | 13.02           | 15.15                     | 11.24        |
-| **Minimum Score**       | 4               | 2                         | 23           |
-| **Maximum Score**       | 92              | 99                        | 99           |
-| **Runtime (seconds)**   | 39.91           | 82.17                     | -            |
-| **MSE**                 | 103.87035       | 87.87605                  | -            |
-
-| Bias Analysis (Ground Truth - Predicted Value) | Transformer |
-|------------------------------------------------|------------------|---------------------------|
-| **Mean Bias**                                   | -6.92           | -3.19                     |
-| **Median Bias**                                 | -5.00           | 0.00                      |
-| **Std Dev Bias**                                | 7.48            | 8.81                      |
-| **Minimum Score Bias**                          | -38             | -59                       |
-| **Maximum Score Bias**                          | 0               | 0                         |
-
-| Statistical Tests and Effect Size Analysis | Transformer |
-|--------------------------------------------|------------------|---------------------------|
-| **t-statistic**                             | -130.754         | -51.232                   |
-| **p-value**                                 | 0.000e+00        | 0.000e+00                 |
-| **Statistical Significance**                | Significant (p < 0.05) | Significant (p < 0.05) |
-| **Cohen's d**                               | -0.925           | -0.362                    |
-| **Effect Size**                             | Large            | Small                     |
-
----
-
-### Experimental Conclusion
-
-Comparing with Table 1 (using "padding" strategy): After using the "skipping" method to process the dataset, **the Transformer shows clear performance degradation**:
-- MSE significantly increased (14.24 → 87.88)
-- Average and median scores decreased
-- Bias from ground truth clearly increased
-- Standard deviation increased
-- Effect size analysis changed from "very small" to "small"
-
-### Figure 3 Analysis
-
-![](Figure_3.png)
-Comparing Figure_1.png with Figure_3.png, we can intuitively observe from the plots that Algorithm 2 (Transformer) exhibits significantly worse bias for low scores. Comparing the previous violin plots and bias bar charts, the low-to-medium score range shows noticeably more severe bias.
-
-**My interpretation:** Padding the training set with 0s may have enabled the model to learn to identify situations where "no matter how cards are played, no points can be scored." These characteristics play an important role in low-score range predictions (situations where "no matter how cards are played, no points can be scored" are more common in low-score ranges), which significantly impacts results.
-
-
----
-
-## 12. The Transformer's Order Sensitivity: Observations, Possible Causes, and Open Questions
-
-I attempted to include the `max_score` from the training set (i.e., the score corresponding to the optimal play strategy, which represents the highest possible score at that moment) in the training process, using A and B as inputs and `max_score` as the target. When examining solely the accuracy of the predicted `max_score`, the results were excellent. The difference between the model's predicted scores and the actual values was generally minimal.
-
-However, through testing, I discovered that the model's high accuracy in predicting `max_score` was only limited to cases where A and B had lengths of 6 and 3, respectively. In other words, the model had not learned the "true" universal method for calculating scores. For instance, when length(A)=9 instead of 6, the prediction results were quite poor.
-
-I also attempted to include `max_score` as an additional auxiliary feature to guide the generation of `best_move`. Unfortunately, this made almost no difference, meaning the model failed to recognize the relationship between `max_score` and `best_move`. Therefore, I abandoned this idea and continued to use only A and B as input features. Since the specific steps of these experiments were essentially the same as the Transformer experiments I demonstrated previously, only with different parameters, I will not elaborate further on the training details and evaluation.
-
-Additionally, it is necessary to examine the permutation invariance issue. One might question: does this problem truly require permutation invariance? My answer is affirmative. Reviewing the game rules, for the same A and B, the maximum score obtainable remains the same regardless of any arbitrary ordering.
-
-### Permutation Invariance Test
-
-Using a sample with A and B that fully meets the requirements, I generated all permutations of B while keeping other data unchanged, combining them with the original sample to expand the test set. I then tested the Transformer model using this test set. If the test results are consistent with the original sample, this indicates the model is permutation-invariant.
-
-Here are the test results from two randomly selected samples:
-
-**Recursive** represents the theoretical maximum score obtained through recursion.
-
-```
-A:[11, 13, 3, 10, 12, 6], B: [13, 8, 1], Transformer result: 66, Recursive result: 66
-A:[11, 13, 3, 10, 12, 6], B: [13, 1, 8], Transformer result: 66, Recursive result: 66
-A:[11, 13, 3, 10, 12, 6], B: [8, 13, 1], Transformer result: 45, Recursive result: 66
-A:[11, 13, 3, 10, 12, 6], B: [8, 1, 13], Transformer result: 45, Recursive result: 66
-A:[11, 13, 3, 10, 12, 6], B: [1, 13, 8], Transformer result: 38, Recursive result: 66
-A:[11, 13, 3, 10, 12, 6], B: [1, 8, 13], Transformer result: 38, Recursive result: 66
-
-A:[6, 5, 9, 11, 10, 13], B: [6, 3, 7], Transformer result: 70, Recursive result: 70
-A:[6, 5, 9, 11, 10, 13], B: [6, 7, 3], Transformer result: 70, Recursive result: 70
-A:[6, 5, 9, 11, 10, 13], B: [3, 6, 7], Transformer result: 12, Recursive result: 70
-A:[6, 5, 9, 11, 10, 13], B: [3, 7, 6], Transformer result: 12, Recursive result: 70
-A:[6, 5, 9, 11, 10, 13], B: [7, 6, 3], Transformer result: 12, Recursive result: 70
-A:[6, 5, 9, 11, 10, 13], B: [7, 3, 6], Transformer result: 12, Recursive result: 70
-```
-
-Comparing the different Transformer predictions within the same sample combination against the constant true theoretical maximum score is sufficient to refute the claim that **this trained** Transformer model is permutation-invariant.
-
-### Conclusion
-
-Empirically, **this trained** `TransformerMovePredictor` is highly sensitive to the element order of input sequence **B**: for the same hand, different initial permutations lead to different feature inputs and ultimately different strategy predictions. But I want to be careful about what this observation does and does not prove. It demonstrates that this particular training run did not reach permutation invariance — it does not show that a Transformer is architecturally incapable of it. In hindsight, the more likely explanation is that the model was not trained well enough to ignore the order information that the features and the positional encoding make available; the mechanisms analyzed below are factors that *permit* order sensitivity, not proof of an inherent limitation. Whether a better-trained Transformer would be permutation-invariant remains an open question.
-
-
-
-### Root Cause Analysis
-
-The observed order sensitivity has at least two contributing factors — one at the data/feature level and one at the modeling level. Both give the model ample *opportunity* to rely on order; whether a well-trained model would still do so is exactly the open question raised above:
-
-#### Order Dependency at the Feature Engineering Level
-
-The (now-removed) `future_score` feature was the original source of explicit order dependency when generating feature vectors for each card element. This root-cause analysis is what motivated the canonicalize solution described below.
-
-- **Key feature `future_score_ratio`**: This feature's calculation is based on all subsequent elements after the current element in list B (`remaining_B = B[i + 1:]`). This means that the "future score" feature value associated with an element directly depends on its position in the input sequence.
-
-- **Example**: For hand B = [10, 20, 30], when calculating features for element 10, its "future" hand is [20, 30]. However, for hand B = [30, 20, 10], when calculating features for element 10, its "future" hand is an empty set []. This results in the same card element having completely different feature vectors input to the model under different input orders.
-
-#### Order Sensitivity at the Model Architecture Level
-
-The Transformer's core components are built to process ordered sequences, so they give the model ample *opportunity* to exploit order — even when doing so is not necessary for the task.
-
-- **Positional Encoding**: The model explicitly adds unique positional encoding information to feature vectors at the input layer. Therefore, even if two elements have identical feature vectors, as long as they are at different positions in the input sequence, the initial information received by the model is different.
-
-- **Self-Attention Mechanism**: This mechanism updates each element's representation by computing the interrelationships among all elements in the sequence. The entire computation process is global and depends on both relative and absolute positions of elements. Any change in input order will completely alter the distribution of attention scores, leading to differences in final output.
-
-#### Considerations on Current Model's Generalization Feasibility
-
-A real tension exists between the standard Transformer's ordered modeling paradigm and a problem whose optimal solution is order-independent in B — although, as discussed above, whether this is a hard limitation or simply a training gap remains unresolved. Moreover, at higher data scales, the current Transformer's features may struggle to adapt, especially the `future_score` feature (since removed) — which was customized based on the assumption that both A and B are very small in length. It implicitly assumed length(B) ≤ 3.
-
-When A and B are very large:
-- The former `future_score` feature only provided a lookahead for scores when length(B) < 3, so it would have minimal impact on the overall score (this feature has since been removed)
-- Additionally, obtaining large-scale training sets with high data volume may be very difficult
-- The lack of permutation invariance leads to weak robustness
-
-#### Potential Solutions and Their Trade-offs
-
-**Solution 1: Test-Time Augmentation (TTA)**
-Of course, we can compute all permutations of B, then make predictions for each B permutation combined with A, and take the maximum predicted result to mask the permutation invariance problem. One specific method is TTA (Test-Time Augmentation). However, this brings length(B)! times the number of predictions, resulting in much higher runtime.
-
-**Solution 2: Modified Model Architecture**
-If we modify the model architecture, we can resolve order sensitivity. For example, using Set Transformer ideas: remove positional encoding and use permutation-invariant aggregation functions, instructing the model to treat B as an unordered set. However, the problem is that B is unordered while A is ordered—this may require a hybrid model architecture.
-
-
-#### Failed Attempts
-
-I conducted several attempts based on these ideas. The main concept was to **transform the handling of the cards-to-be-played group (B cards) from an "ordered sequence" to an "unordered set"**.
-
-Subsequent testing proved that although it did solve the permutation invariance problem of group B, its accuracy decreased. It performed premature abstraction and information aggregation precisely when individual details needed to be preserved most, thereby losing critical signals necessary for making precise decisions. The set-pool approach overlooked that the core of this task is not a pure set processing problem.
-
-Although B itself is unordered, the final decision—which B element to insert into which position in A—is a relational reasoning problem that highly depends on individual-to-individual (B_i vs A_j) and individual-to-order (B_i vs the ordered structure of A) relationships. Additionally, the adjustments made caused it to lose key heuristic optimizations for special cases. We can observe where this new model fails from the attention map:
-
-![](AttentionMap.png)
-
-> model1 represents the original model, model2 represents the hybrid model I attempted
-
-From beginning to end, the model treats all input features (A and B) as a whole, updating its understanding globally at every layer — the behavior of a standard Transformer encoder. My attempt to force a set-based treatment came at the cost of the fine-grained relational reasoning this task actually needs. What this failed attempt taught me is that both extremes — fully ordered and fully set-based — are wrong for this problem, and that the right design lies somewhere in between.
-
-
 
 # Part III: Server Development and Game Architecture
 
@@ -1470,15 +1261,15 @@ Using draw.io to create C4 model drafts, then writing DSL scripts and rendering 
   }
 </style>
 
-<img src="c1.png" alt="level 1">
+<img src="SystemContext.svg" alt="Context Diagram">
 
 #### Context Diagram
 
-<img src="c2.png" alt="level 2">
+<img src="Containers.svg" alt="Container Diagram">
 
 #### Container Diagram
 
-<img src="c3.png" alt="level 3">
+<img src="ComponentDiagram.svg" alt="Component Diagram">
 
 #### Component Diagram
 

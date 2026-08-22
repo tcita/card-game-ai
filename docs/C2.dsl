@@ -4,7 +4,7 @@ workspace "Containers for Unity Card Game" {
 
         unityCardGame = softwareSystem "Unity Card Game" "System" {
             client = container "Unity Card Game Client" "Provides the UI for the game, allows players to see cards and make moves.\nAutomatically moves cards on computer's turn." "unity, c#, http"
-            server = container "Local Card Game Server" "Generates a move strategy \nfor the computer player based on \ntwo AI models" "http, flask, AI, python"
+            server = container "Local Card Game Server" "Generates a move strategy \nfor the computer player based on a \nTransformer model" "http, flask, AI, python"
         }
 
         player -> client "Move cards,\nEnd turn"
