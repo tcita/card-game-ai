@@ -4,10 +4,10 @@
 > **均匀新手牌 + 递归现算真值 max_score + tie-aware 判定**（预测策略实际得分 == max_score 即算对）。
 > 置换不变性：同一手牌遍历 B 全部排列，统计仍能命中最优的比例。
 >
-> **当前最佳模型：canon2m**（2M canonicalize，§6.9）——tie-aware 0.588、置换不变性 0.543、一致率 0.880。
-> Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13）进一步把 tie-aware 推到 0.728（30万）。
-> **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，待 poscls2m（6维）重训后恢复。
-> **进行中：** poscls2m 训练（2M 全随机 + canonicalize + pos_cls + 6维，pos_cls loss 已向量化 9.5×，~7min/epoch）；EN.md 文档重构已完成（§8.1）；mean-field Θ(n^{3/2}) 复杂度已实测证伪并替换为指数分析（§8.2）。
+> **当前最佳模型：poscls2m**（2M canonicalize + pos_cls，§6.15）——tie-aware 0.726、置换不变性 0.850、一致率 0.904、order 错误 0.0%。
+> Section 15 置换不变性问题已由 canonicalize 方向解决；pos 分类头（§6.13/§6.15）把 tie-aware 从 0.588 推到 0.726。
+> **注：** GA 与 future_score 已全仓库移除（§6.14），特征 7→6 维。canon2m/poscls01（7维）评测失效，已被 poscls2m（6维）取代。
+> **已完成：** poscls2m 训练 + 评测（新最佳，2M 红利≈0）；EN.md 文档重构（§8.1）；mean-field Θ(n^{3/2}) 证伪 + 指数分析（§8.2）。
 
 ---
 
@@ -291,7 +291,32 @@
 - **关键**：poscls01 仅用 30万 就已超越 2M canon2m（tie-aware 0.728 > 0.588）——pos 分类头是比数据规模更高效的提升杠杆。
 - **下一步**：上 2M 全量 + 全随机新数据（canonicalize + pos_cls），预期 tie-aware ~0.75+、pos 错误进一步降。
 
-### 6.14 GA 与 future_score 全仓库移除（2026-08-22）
+### 6.15 poscls2m 全量结果（exp_poscls2m，2M·100ep，早停 epoch24）✅ 新最佳
+- **配置**：data_uniform_tie_2m（200万全随机，pos_ties）+ canonicalize_b=True + pos_cls=True + 6 维 + pos_weight=1.0 + permute_b=False。warmup5 + patience12，epoch24 触发早停（最佳 epoch12，loss ~1.94；poscls01 同结构 30万 loss 1.846）。pos_cls loss 已向量化（index_put_，9.5× 提速，76→8 min/epoch）。
+- **评测**（rounds=800，decomp=300，均匀新手牌+递归真值）：
+
+| 指标 | **poscls2m(2M)** | poscls01(30万) | canon2m(2M MSE pos) |
+|---|---|---|---|
+| **tie-aware** | **0.726** | 0.728 | 0.588 |
+| 归一化得分 | 0.946 | 0.920 | — |
+| order 错误 | **0.0%** | 7.7% | 11.5% |
+| **pos 错误** | **13.0%** | 20.0% | 33.5% |
+| pos 均差 | 21.0 | 16.3 | 19.0 |
+| 平均偏差 | 3.22 | — | 9.25 |
+| MSE | 82.13 | — | 263 |
+| 置换不变性 | **0.850** | 0.710 | 0.543 |
+| 置换命中率 | 0.864 | — | 0.603 |
+| 输出一致率 | 0.904 | 0.892 | 0.880 |
+| 推理时间 | 2.76 ms | — | — |
+
+- **判定：新最佳真实模型**（tie-aware 0.726，远超 canon2m 0.588；置换不变性 0.850、一致率 0.904 双双历史最高；order 错误降到 0.0%）。
+- **2M 数据红利≈0（核心发现）**：tie-aware 0.728(30万) → 0.726(2M)，6.6× 数据量**未带来质量提升**，坐实 §5.6"数据收益衰减快"。**pos_cls 是比数据规模更高效的提升杠杆**——§6.13 的判断成立。
+- **数据红利只体现在置换不变性**：0.710→0.850（+0.14），更多排列→更稳升序策略；但策略质量没提升——说明 2M 让模型在升序输入下更稳，没让它学更好策略。
+- **pos 错误从 20% 降到 13%**：2M 数据对 pos 头有帮助（更多样本→更准分类），但 tie-aware 没涨说明 pos 改善被其它瓶颈抵消。
+- **order 错误 0.0%**：canonicalize + pos_cls 组合让 order 完全学对——pos_cls 不再拖累 order 头（§6.13 的耦合诊断），canonicalize 消除排列歧义。
+- **剩余短板**：pos 错误 13% 是唯一短板（pos 均差 21，比 poscls01 的 16.3 还高——大样本下 pos 预测更分散）。tie-aware 上限被 pos 卡。
+- **结论**：poscls2m 是当前主线最佳模型，替代 canon2m。下一步若要突破 0.73，需改 pos 头架构（如更大 pos_cls 容量、或 pos/order 联合解码），非堆数据。
+- **注**：评测末尾 small_exp.py 有 `IndexError: labels[1]`（baseline 标签缺失的小 bug，本次 `--baseline /nonexistent`），不影响评测——所有指标已打印完才报错，exit code 0。
 
 **决策：移除 GA + future_score + 依赖它们的死变体，仓库收敛为单 transformer 叙事。**
 

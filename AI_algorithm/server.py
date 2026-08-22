@@ -41,9 +41,8 @@ def resource_path(relative_path):
 
 
 # 定义模型路径 (Define model paths)
-# TODO: 待 poscls2m 重训后更新为最终模型（canonicalize + pos_cls + 6维特征）
-MODEL_PATH = resource_path("trained/exp_canon2m.pth")
-# MODEL_PATH = resource_path("AI_algorithm/trained/transformer_move_predictor_6x3.pth")
+# poscls2m：2M canonicalize + pos_cls + 6维特征（当前最佳：tie-aware 0.726）
+MODEL_PATH = resource_path("trained/exp_poscls2m.pth")
 
 def load_models():
     """
@@ -57,7 +56,7 @@ def load_models():
     logging.info(f"Loading model from path: {MODEL_PATH}")
 
     try:
-        # v2 架构（canon2m/poscls 系列：d_model=512, 6层, ff=2048, 6维特征, canonicalize 推理）
+        # v2 架构（poscls2m：d_model=512, 6层, ff=2048, 6维特征, canonicalize + pos_cls 推理）
         d_model = 512
         nhead = 8
         num_encoder_layers = 6
@@ -67,7 +66,7 @@ def load_models():
         TR_MODEL = TransformerMovePredictor(
             input_dim=input_dim, d_model=d_model, nhead=nhead,
             num_encoder_layers=num_encoder_layers, dim_feedforward=dim_feedforward,
-            dropout=0.1, num_a=NUM_A, num_b=NUM_B
+            dropout=0.1, num_a=NUM_A, num_b=NUM_B, pos_cls=True
         ).to(device)
 
         TR_MODEL.load_state_dict(torch.load(MODEL_PATH, map_location=device))
