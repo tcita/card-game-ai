@@ -893,7 +893,7 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
         pred_order_indices = sort_order(order_logits).squeeze(0).cpu().numpy()
         if model.pos_cls:
             # pos 分类头：logits (1,3,9) -> argmax 出合法位置
-            pred_moves_clipped = decode_pos_cls(pos_preds, self.num_a, self.num_b).squeeze(0).cpu().numpy().tolist()
+            pred_moves_clipped = decode_pos_cls(pos_preds, model.num_a, model.num_b).squeeze(0).cpu().numpy().tolist()
         else:
             pred_moves_raw = pos_preds.squeeze(0).cpu().numpy()
             pos_range_base = len(A)
@@ -917,13 +917,10 @@ def Transformer_predict(A, B, model, num_a=6, num_b=3):
 
         return best_moves
     except Exception as e:
-        print(f"使用 Transformer 预测时出错 (6x3): A={A}, B={B}")
-        print(f"错误信息: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        print("返回默认策略")
-        default_strategy = [[i, 1] for i in range(len(B))]
-        return default_strategy
+        # 不静默回退默认策略——让调用方看到真实失败。单样本推理仅 __main__ 基准用，
+        # server 走 Transformer_predict_batch（有自己的兜底）。静默回退会掩盖 bug
+        # （如 self→model 的 NameError 曾让 poscls2m 单样本推理永远返回默认策略）。
+        raise RuntimeError(f"Transformer_predict 失败 (A={A}, B={B}): {e}") from e
 
 
 
