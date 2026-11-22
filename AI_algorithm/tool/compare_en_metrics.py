@@ -1,7 +1,7 @@
 """
-manual.md §8 Algorithm Performance Comparison —— 公平协议复刻
+manual.md 评估结果 —— 公平协议复刻
 
-用 manual.md 第8节的三张表指标（性能/偏差/统计检验）+ Table4 置换不变性，在公平协议下
+用 manual.md 的三张表指标（性能/偏差/排列不变性），在公平协议下
 对比两个 transformer 模型（默认 v1 vs canon2m）+ Ground Truth (暴力递归 max_score)。
 
 注：GA 已从仓库移除。v1（6维+future_score）与 canon2m（7维）在 future_score 清理、
@@ -26,7 +26,6 @@ import time
 
 import numpy as np
 import torch
-from scipy import stats
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(os.path.dirname(BASE))
@@ -174,25 +173,11 @@ def main():
     print(f"{'Std Dev Bias':<22}" + "".join(f"{biases[k].std():>14.2f}" for k in keys))
     print(f"{'Minimum Bias':<22}" + "".join(f"{biases[k].min():>14}" for k in keys))
     print(f"{'Maximum Bias':<22}" + "".join(f"{biases[k].max():>14}" for k in keys))
-
-    print("\n=== Table 3: Statistical Tests and Effect Size ===")
-    print(f"{'Metric':<26}" + "".join(f"{k:>16}" for k in keys))
-    n = args.n
-    def triplet(b):
-        mb, sb = b.mean(), b.std(ddof=1)
-        t_stat = mb / (sb / np.sqrt(n)) if sb > 0 else float('inf')
-        p = 2 * stats.t.sf(abs(t_stat), df=n - 1)
-        d = mb / sb if sb > 0 else float('inf')
-        return t_stat, p, d
-    trips = {k: triplet(biases[k]) for k in keys}
-    print(f"{'t-statistic':<26}" + "".join(f"{trips[k][0]:>16.3f}" for k in keys))
-    print(f"{'p-value':<26}" + "".join(f"{trips[k][1]:>16.3e}" for k in keys))
-    print(f"{'Cohen d':<26}" + "".join(f"{trips[k][2]:>16.3f}" for k in keys))
     print("\n注：bias = 真值 - 预测 ≥ 0（strategy_TrueScore 必 ≤ max_score）；")
     print("    公平协议（均匀发牌+递归真值），不继承生成器标签偏见。")
 
-    # === Table 4: 置换不变性（manual.md §8 指标看不到的关键维度）===
-    print("\n=== Table 4: Permutation Invariance (排列敏感性) ===")
+    # === Table 3: 置换不变性（单发得分指标看不到的关键维度）===
+    print("\n=== Table 3: Permutation Invariance (排列敏感性) ===")
     print("（每手牌遍历 B 全部 6 种值排列；n_perm 手）")
     import itertools as _it
     n_perm = min(300, args.n)
@@ -222,8 +207,8 @@ def main():
     print(f"{'Metric':<32}" + "".join(f"{k:>14}" for k in keys))
     print(f"{'全排列达最优占比':<24}" + "".join(f"{perm_results[k][0]:>14.3f}" for k in keys))
     print(f"{'达最优的排列占比':<24}" + "".join(f"{perm_results[k][1]:>14.3f}" for k in keys))
-    print("\n解读：单次得分质量（Table1-3）看不到排列敏感性。")
-    print("      Table4 才是衡量模型是否真正学到策略（而非背分布）的关键维度。")
+    print("\n解读：单次得分质量（Table 1-2）看不到排列敏感性。")
+    print("      Table 3 才是衡量模型是否真正学到策略（而非背分布）的关键维度。")
 
 
 if __name__ == "__main__":
